@@ -187,16 +187,20 @@ impl CadDocument {
         match self.block_entity_handles.get(&record.handle) {
             Some(source) => {
                 let valid: HashSet<u64> = live.iter().map(|h| h.value()).collect();
-                let kept: Vec<Handle> = source
+                let mut kept: Vec<Handle> = source
                     .iter()
                     .copied()
                     .filter(|h| valid.contains(&h.value()))
                     .collect();
-                if kept.len() == live.len() {
-                    kept
-                } else {
-                    live.to_vec()
+                if kept.len() != live.len() {
+                    let in_kept: HashSet<u64> = kept.iter().map(|h| h.value()).collect();
+                    for &handle in live {
+                        if !in_kept.contains(&handle.value()) {
+                            kept.push(handle);
+                        }
+                    }
                 }
+                kept
             }
             None => live.to_vec(),
         }

@@ -1203,8 +1203,15 @@ impl<'a> DwgObjectWriter<'a> {
     /// Allocate a new unique handle for sub-entities (vertices, seqend)
     /// that don't have handles assigned by the document.
     pub fn alloc_handle(&mut self) -> Handle {
+        while self.next_alloc_handle == 0
+            || self.live_handles.contains(&self.next_alloc_handle)
+            || self.registered_handles.contains(&self.next_alloc_handle)
+            || self.document.raw_records.contains_key(&self.next_alloc_handle)
+        {
+            self.next_alloc_handle = self.next_alloc_handle.saturating_add(1);
+        }
         let h = self.next_alloc_handle;
-        self.next_alloc_handle += 1;
+        self.next_alloc_handle = self.next_alloc_handle.saturating_add(1);
         Handle::new(h)
     }
 

@@ -3159,9 +3159,10 @@ impl DwgDocumentBuilder {
         // Ensure allocations made by the repair steps start above every source
         // record, even when the file's HANDSEED was stale.
         let max_from_reader = handles.iter().max().copied().unwrap_or(0);
-        if max_from_reader + 1 > document.header.handle_seed {
-            document.header.handle_seed = max_from_reader + 1;
+        if max_from_reader.saturating_add(1) > document.header.handle_seed {
+            document.header.handle_seed = max_from_reader.saturating_add(1);
         }
+        document.synchronize_handle_allocator();
 
         // ── Post-pass: root dictionary ─────────────────────────────────
         //
@@ -4116,6 +4117,7 @@ impl DwgDocumentBuilder {
             crate::io::dxf::multiline_attributes::merge(document);
         }
         document.ensure_model_layout();
+        document.synchronize_handle_allocator();
 
         document.original_objects = document
             .objects

@@ -974,3 +974,552 @@ fn unchanged_frozen_layer_viewport_keeps_exact_layer_handles_and_seed() {
         assert_eq!(saved.layers.get("FROZEN_B").unwrap().handle, frozen2_h);
     }
 }
+
+#[test]
+fn add_line_preserves_insert_with_single_line_field_attribs_and_plain_inserts() {
+    use crate::fields::NewField;
+    use crate::tables::BlockRecord;
+
+    let opts = DwgWriteOptions {
+        preserve_unchanged_records: true,
+    };
+
+    for version in [DxfVersion::AC1024, DxfVersion::AC1018, DxfVersion::AC1032] {
+        let mut doc = CadDocument::with_version(version);
+        let mut block = BlockRecord::new("TITLEBLK");
+        block.handle = doc.allocate_handle();
+        block.block_entity_handle = doc.allocate_handle();
+        block.block_end_handle = doc.allocate_handle();
+        doc.block_records.add(block).unwrap();
+
+        let def1 = AttributeDefinition::simple("DRAWING_NO");
+        let def2 = AttributeDefinition::simple("REV");
+        let def3 = AttributeDefinition::simple("TITLE");
+        doc.add_entity_to_block(EntityType::AttributeDefinition(def1.clone()), "TITLEBLK")
+            .unwrap();
+        doc.add_entity_to_block(EntityType::AttributeDefinition(def2.clone()), "TITLEBLK")
+            .unwrap();
+        doc.add_entity_to_block(EntityType::AttributeDefinition(def3.clone()), "TITLEBLK")
+            .unwrap();
+
+        // Multiline INSERT (matches real AC1024 drawings mixing multiline
+        // attributes, plain single-line ATTRIBs, and single-line FIELD ATTRIBs)
+        let mut def_ml = AttributeDefinition::simple("NOTES");
+        def_ml.is_multiline = true;
+        def_ml.mtext_flag = MTextFlag::MultiLine;
+        def_ml.default_value = "Line1\\PLine2".into();
+        let mut ml_mtext = MText::with_value(&def_ml.default_value, Vector3::ZERO);
+        ml_mtext.rectangle_width = 20.0;
+        def_ml.embedded_mtext = Some(Box::new(ml_mtext));
+        doc.add_entity_to_block(EntityType::AttributeDefinition(def_ml.clone()), "TITLEBLK")
+            .unwrap();
+        let mut ml_att = AttributeEntity::from_definition(&def_ml, Some("NoteA\\PNoteB".into()));
+        ml_att.common.handle = doc.allocate_handle();
+        let mut ins_ml = Insert::new("TITLEBLK", Vector3::new(90.0, 20.0, 0.0));
+        ins_ml.attributes.push(ml_att);
+        let ins_ml_h = doc.add_entity(EntityType::Insert(ins_ml)).unwrap();
+
+        // Plain INSERT with plain single-line ATTRIBs
+        let mut patt1 = AttributeEntity::from_definition(&def1, Some("PLAIN-1".into()));
+        patt1.common.handle = doc.allocate_handle();
+        let mut patt2 = AttributeEntity::from_definition(&def2, Some("0".into()));
+        patt2.common.handle = doc.allocate_handle();
+        let mut ins_plain = Insert::new("TITLEBLK", Vector3::new(50.0, 20.0, 0.0));
+        ins_plain.attributes.push(patt1);
+        ins_plain.attributes.push(patt2);
+        let ins_plain_h = doc.add_entity(EntityType::Insert(ins_plain)).unwrap();
+
+        // INSERT with single-line ATTRIBs carrying ACAD_FIELD -> FIELD (and FIELDLIST)
+        let mut att1 = AttributeEntity::from_definition(&def1, Some("DWG-001".into()));
+        att1.common.handle = doc.allocate_handle();
+        let att1_h = att1.common.handle;
+        let mut att2 = AttributeEntity::from_definition(&def2, Some("A".into()));
+        att2.common.handle = doc.allocate_handle();
+        let att2_h = att2.common.handle;
+        let mut att3 = AttributeEntity::from_definition(&def3, Some("SITE PLAN".into()));
+        att3.common.handle = doc.allocate_handle();
+        let mut ins_field = Insert::new("TITLEBLK", Vector3::new(10.0, 20.0, 0.0));
+        ins_field.attributes.push(att1);
+        ins_field.attributes.push(att2);
+        ins_field.attributes.push(att3);
+        let ins_field_h = doc.add_entity(EntityType::Insert(ins_field)).unwrap();
+
+        // Attach fields after adding INSERTs so FIELD/FIELDLIST/XDIC sit at the
+        // highest handles in the file (above all top-level entities).
+        doc.set_text_field(
+            att1_h,
+            "%<\\_FldIdx 0>%",
+            vec![NewField::new("\\AcVar Filename \\f \"%fn2\"", "DWG-001")],
+        )
+        .expect("set_text_field on single-line ATTRIB 1");
+        doc.set_text_field(
+            att2_h,
+            "%<\\_FldIdx 0>%",
+            vec![NewField::new("\\AcVar Author", "A")],
+        )
+        .expect("set_text_field on single-line ATTRIB 2");
+
+        let mut decoded = read(DwgWriter::write_to_vec(&doc).unwrap());
+        assert_captured(&decoded);
+
+        // Unmodified save invariant: encoded 0, dropped 0.
+        let (unchanged_bytes, unchanged_report) =
+            DwgWriter::write_to_vec_with_report(&decoded, &opts).unwrap();
+        assert_eq!(unchanged_report.encoded_count(), 0, "{version:?}:\n{unchanged_report}");
+        assert_eq!(unchanged_report.dropped_count(), 0, "{version:?}:\n{unchanged_report}");
+        assert_changes(&decoded, &read(unchanged_bytes), &[]);
+
+        // Allocator must start strictly above every record in the file
+        // (including FIELD, FIELDLIST, ATTRIB, SEQEND, DICTIONARY).
+        let max_source = decoded.raw_records.keys().copied().max().unwrap_or(0);
+        assert!(
+            decoded.next_handle() > max_source,
+            "{version:?}: next_handle ({:#X}) must exceed max source handle ({:#X})",
+            decoded.next_handle(),
+            max_source
+        );
+
+        let ins_handles = |d: &CadDocument, h: Handle| match d.get_entity(h).unwrap() {
+            EntityType::Insert(i) => (
+                i.attributes.iter().map(|a| a.common.handle).collect::<Vec<_>>(),
+                i.seqend_handle,
+            ),
+            _ => panic!(),
+        };
+        let before_field_ins = ins_handles(&decoded, ins_field_h);
+        let before_plain_ins = ins_handles(&decoded, ins_plain_h);
+        let before_ml_ins = ins_handles(&decoded, ins_ml_h);
+
+        // Add ONLY one LINE
+        let model = decoded.block_records.get("*Model_Space").unwrap().handle;
+        let added = line(&mut decoded, 99.0);
+        assert!(
+            added.value() > max_source,
+            "{version:?}: added LINE handle {added:?} collided with/below max source {max_source:#X}"
+        );
+
+        let (bytes, report) = DwgWriter::write_to_vec_with_report(&decoded, &opts).unwrap();
+        assert_eq!(report.dropped_count(), 0, "{version:?}: dropped:\n{report}");
+        assert_eq!(
+            report.by_name("INSERT").unwrap().encoded_total(),
+            0,
+            "{version:?}: INSERT re-encoded:\n{report}"
+        );
+        assert_eq!(
+            report.by_name("ATTRIB").unwrap().encoded_total(),
+            0,
+            "{version:?}: ATTRIB re-encoded:\n{report}"
+        );
+        assert_eq!(
+            report.by_name("SEQEND").unwrap().encoded_total(),
+            0,
+            "{version:?}: SEQEND re-encoded:\n{report}"
+        );
+        assert_eq!(
+            report.by_name("FIELD").unwrap().encoded_total(),
+            0,
+            "{version:?}: FIELD re-encoded:\n{report}"
+        );
+        assert_eq!(
+            report.by_name("FIELDLIST").unwrap().encoded_total(),
+            0,
+            "{version:?}: FIELDLIST re-encoded:\n{report}"
+        );
+        let line_report = report.by_name("LINE").unwrap();
+        assert_eq!(line_report.encoded_for(crate::DwgEncodeReason::NoRaw), 1);
+        assert_eq!(line_report.encoded_total(), 1);
+        let br_report = report.by_name("BLOCK_RECORD").unwrap();
+        assert_eq!(br_report.encoded_total(), 1);
+        assert_eq!(report.encoded_count(), 2, "{version:?}:\n{report}");
+
+        let saved = read(bytes);
+        assert_eq!(ins_handles(&saved, ins_field_h), before_field_ins, "{version:?} field INSERT handles changed");
+        assert_eq!(ins_handles(&saved, ins_plain_h), before_plain_ins, "{version:?} plain INSERT handles changed");
+        assert_eq!(ins_handles(&saved, ins_ml_h), before_ml_ins, "{version:?} multiline INSERT handles changed");
+        assert_changes(&decoded, &saved, &[model, added]);
+    }
+}
+
+#[test]
+fn edited_insert_with_field_attributes_keeps_attrib_and_seqend_handles() {
+    use crate::fields::NewField;
+    use crate::tables::BlockRecord;
+
+    let opts = DwgWriteOptions {
+        preserve_unchanged_records: true,
+    };
+
+    for version in [DxfVersion::AC1024, DxfVersion::AC1018, DxfVersion::AC1032] {
+        let mut doc = CadDocument::with_version(version);
+        let mut block = BlockRecord::new("TAGBLK");
+        block.handle = doc.allocate_handle();
+        block.block_entity_handle = doc.allocate_handle();
+        block.block_end_handle = doc.allocate_handle();
+        doc.block_records.add(block).unwrap();
+
+        let def1 = AttributeDefinition::simple("CODE");
+        let def2 = AttributeDefinition::simple("NOTE");
+        doc.add_entity_to_block(EntityType::AttributeDefinition(def1.clone()), "TAGBLK")
+            .unwrap();
+        doc.add_entity_to_block(EntityType::AttributeDefinition(def2.clone()), "TAGBLK")
+            .unwrap();
+
+        let mut att1 = AttributeEntity::from_definition(&def1, Some("F-1".into()));
+        att1.common.handle = doc.allocate_handle();
+        let att1_h = att1.common.handle;
+        let mut att2 = AttributeEntity::from_definition(&def2, Some("Original".into()));
+        att2.common.handle = doc.allocate_handle();
+        let att2_h = att2.common.handle;
+        let mut ins = Insert::new("TAGBLK", Vector3::new(5.0, 5.0, 0.0));
+        ins.attributes.push(att1);
+        ins.attributes.push(att2);
+        let ins_h = doc.add_entity(EntityType::Insert(ins)).unwrap();
+        doc.set_text_field(
+            att1_h,
+            "%<\\_FldIdx 0>%",
+            vec![NewField::new("\\AcVar Filename \\f \"%fn2\"", "F-1")],
+        )
+        .expect("set_text_field");
+
+        // Second untouched INSERT that must stay completely verbatim.
+        let mut other_att = AttributeEntity::from_definition(&def1, Some("UNTOUCHED".into()));
+        other_att.common.handle = doc.allocate_handle();
+        let mut other_ins = Insert::new("TAGBLK", Vector3::new(30.0, 5.0, 0.0));
+        other_ins.attributes.push(other_att);
+        let other_ins_h = doc.add_entity(EntityType::Insert(other_ins)).unwrap();
+
+        let mut decoded = read(DwgWriter::write_to_vec(&doc).unwrap());
+        assert_captured(&decoded);
+
+        let (orig_att_handles, orig_seqend, orig_xdic) = match decoded.get_entity(ins_h).unwrap() {
+            EntityType::Insert(i) => (
+                i.attributes.iter().map(|a| a.common.handle).collect::<Vec<_>>(),
+                i.seqend_handle.expect("seqend"),
+                i.attributes[0].common.xdictionary_handle,
+            ),
+            _ => panic!(),
+        };
+
+        // Legitimately edit the INSERT (move it and update plain attribute value).
+        if let Some(EntityType::Insert(i)) = decoded.get_entity_mut(ins_h) {
+            i.insert_point.x += 12.0;
+            i.attributes[1].value = "Updated".into();
+        }
+
+        let (bytes, report) = DwgWriter::write_to_vec_with_report(&decoded, &opts).unwrap();
+        assert_eq!(report.dropped_count(), 0, "{version:?}: dropped:\n{report}");
+        assert_eq!(report.by_name("INSERT").unwrap().verbatim, 1);
+        assert_eq!(report.by_name("INSERT").unwrap().encoded_total(), 1);
+        assert_eq!(report.by_name("ATTRIB").unwrap().verbatim, 1);
+        assert_eq!(report.by_name("ATTRIB").unwrap().encoded_total(), 2);
+        assert_eq!(report.by_name("SEQEND").unwrap().verbatim, 1);
+        assert_eq!(report.by_name("SEQEND").unwrap().encoded_total(), 1);
+        assert_eq!(report.by_name("FIELD").unwrap().encoded_total(), 0);
+        assert_eq!(report.by_name("FIELDLIST").unwrap().encoded_total(), 0);
+
+        let saved = read(bytes);
+        let (saved_att_handles, saved_seqend, saved_xdic, saved_val) =
+            match saved.get_entity(ins_h).unwrap() {
+                EntityType::Insert(i) => (
+                    i.attributes.iter().map(|a| a.common.handle).collect::<Vec<_>>(),
+                    i.seqend_handle.expect("seqend"),
+                    i.attributes[0].common.xdictionary_handle,
+                    i.attributes[1].value.clone(),
+                ),
+                _ => panic!(),
+            };
+        assert_eq!(saved_att_handles, orig_att_handles, "{version:?}: ATTRIB handles re-allocated");
+        assert_eq!(saved_seqend, orig_seqend, "{version:?}: SEQEND handle re-allocated");
+        assert_eq!(saved_xdic, orig_xdic, "{version:?}: ATTRIB xdictionary lost");
+        assert_eq!(saved_val, "Updated");
+
+        // No records added or dropped; only handles belonging to the edited
+        // INSERT group may differ in raw bytes (unchanged att1/seqend may
+        // re-encode identically).
+        let before_keys: BTreeSet<u64> = decoded.raw_records.keys().copied().collect();
+        let after_keys: BTreeSet<u64> = saved.raw_records.keys().copied().collect();
+        assert_eq!(before_keys, after_keys, "{version:?}: handle set changed on edit");
+        let allowed: BTreeSet<u64> = [ins_h, orig_seqend, att1_h, att2_h]
+            .into_iter()
+            .map(|h| h.value())
+            .collect();
+        let changed: BTreeSet<u64> = before_keys
+            .iter()
+            .copied()
+            .filter(|h| decoded.raw_records[h] != saved.raw_records[h])
+            .collect();
+        assert!(changed.contains(&ins_h.value()), "{version:?}: edited INSERT must change");
+        assert!(changed.contains(&att2_h.value()), "{version:?}: edited ATTRIB must change");
+        assert!(
+            changed.is_subset(&allowed),
+            "{version:?}: unexpected records changed: {:?}",
+            changed.difference(&allowed).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            decoded.raw_records[&other_ins_h.value()],
+            saved.raw_records[&other_ins_h.value()]
+        );
+    }
+}
+
+#[test]
+fn add_line_with_table_star_t_entities_above_handseed_keeps_block_verbatim_and_unique_handles() {
+    use crate::tables::BlockRecord;
+
+    let opts = DwgWriteOptions {
+        preserve_unchanged_records: true,
+    };
+
+    for version in [DxfVersion::AC1021, DxfVersion::AC1024, DxfVersion::AC1032] {
+        let mut doc = CadDocument::with_version(version);
+        let mut table_block = BlockRecord::new("*T1");
+        table_block.flags.anonymous = true;
+        table_block.handle = doc.allocate_handle();
+        table_block.block_entity_handle = doc.allocate_handle();
+        table_block.block_end_handle = doc.allocate_handle();
+        let table_block_handle = table_block.handle;
+        doc.block_records.add(table_block).unwrap();
+
+        let mut table = Table::new(Vector3::new(10.0, 20.0, 0.0), 2, 2);
+        table.block_record_handle = Some(table_block_handle);
+        table.block_name = "*T1".into();
+        table.rows[0].cells[0] = TableCell::text("Header");
+        table.rows[1].cells[0] = TableCell::text("Row1");
+        let table_h = doc.add_entity(EntityType::Table(Box::new(table))).unwrap();
+
+        // Place the *T1 block's LINEs at explicit handles well above the
+        // document's prior HANDSEED, then simulate a stale HANDSEED sitting
+        // right at the first *T1 LINE handle.
+        let stale_seed = doc.header.handle_seed + 0x40;
+        let mut t_line_handles = Vec::new();
+        for i in 0..3u64 {
+            let mut l = Line::from_points(
+                Vector3::new(0.0, i as f64 * 5.0, 0.0),
+                Vector3::new(20.0, i as f64 * 5.0, 0.0),
+            );
+            l.common.handle = Handle::new(stale_seed + i);
+            l.common.reactors.push(table_h);
+            t_line_handles.push(doc.add_entity_to_block(EntityType::Line(l), "*T1").unwrap());
+        }
+
+        let decoded = read(DwgWriter::write_to_vec(&doc).unwrap());
+        assert_captured(&decoded);
+
+        // Unmodified save invariant: encoded 0, dropped 0.
+        let (unchanged_bytes, unchanged_report) =
+            DwgWriter::write_to_vec_with_report(&decoded, &opts).unwrap();
+        assert_eq!(unchanged_report.encoded_count(), 0, "{version:?}:\n{unchanged_report}");
+        assert_eq!(unchanged_report.dropped_count(), 0, "{version:?}:\n{unchanged_report}");
+        assert_changes(&decoded, &read(unchanged_bytes), &[]);
+
+        let model = decoded.block_records.get("*Model_Space").unwrap().handle;
+        let max_before = decoded.raw_records.keys().copied().max().unwrap();
+
+        // Simulate a document whose HANDSEED and next_handle sit below the *T1 LINEs.
+        let mut stale_doc = decoded.clone();
+        stale_doc.next_handle = stale_seed;
+        stale_doc.header.handle_seed = stale_seed;
+
+        let added = line(&mut stale_doc, 99.0);
+        assert!(
+            !t_line_handles.contains(&added),
+            "{version:?}: added LINE {added:?} collided with *T1 LINE handles {t_line_handles:?}"
+        );
+        assert!(
+            added.value() > max_before,
+            "{version:?}: added LINE {added:?} must sit above max existing handle {max_before:#X}"
+        );
+
+        let (bytes, report) = DwgWriter::write_to_vec_with_report(&stale_doc, &opts).unwrap();
+        assert_eq!(report.dropped_count(), 0, "{version:?}: dropped:\n{report}");
+        assert_eq!(
+            report.by_name("ACAD_TABLE").unwrap().encoded_total(),
+            0,
+            "{version:?}: ACAD_TABLE re-encoded:\n{report}"
+        );
+        let line_report = report.by_name("LINE").unwrap();
+        assert_eq!(
+            line_report.verbatim, 3,
+            "{version:?}: all 3 *T1 LINEs must stay verbatim:\n{report}"
+        );
+        assert_eq!(line_report.encoded_for(crate::DwgEncodeReason::NoRaw), 1);
+        assert_eq!(line_report.encoded_total(), 1);
+        let br_report = report.by_name("BLOCK_RECORD").unwrap();
+        assert_eq!(
+            br_report.encoded_total(),
+            1,
+            "{version:?}: only *Model_Space BLOCK_RECORD may encode:\n{report}"
+        );
+        assert_eq!(report.encoded_count(), 2, "{version:?}:\n{report}");
+
+        let saved = read(bytes);
+        assert_changes(&decoded, &saved, &[model, added]);
+
+        // Every *T1 block entity keeps its exact handle, bytes, and reactor; no duplicates.
+        let saved_t_block = saved
+            .block_records
+            .iter()
+            .find(|r| r.handle == table_block_handle)
+            .expect("*T1 block");
+        assert_eq!(saved_t_block.entity_handles, t_line_handles);
+        for &lh in &t_line_handles {
+            let ent = saved.get_entity(lh).expect("*T1 LINE present");
+            assert!(ent.common().reactors.contains(&table_h));
+            assert_eq!(decoded.raw_records[&lh.value()], saved.raw_records[&lh.value()]);
+        }
+        // Check no duplicate handles across entities & objects.
+        let mut seen = BTreeSet::new();
+        for e in saved.entities() {
+            assert!(seen.insert(e.common().handle), "duplicate entity handle {:?}", e.common().handle);
+        }
+        assert!(saved.header.handle_seed > added.value());
+    }
+}
+
+#[test]
+fn synchronize_handle_allocator_covers_folded_sub_entities() {
+    use crate::tables::BlockRecord;
+
+    let mut doc = CadDocument::with_version(DxfVersion::AC1024);
+    let mut block = BlockRecord::new("SUBBLK");
+    block.handle = doc.allocate_handle();
+    block.block_entity_handle = doc.allocate_handle();
+    block.block_end_handle = doc.allocate_handle();
+    doc.block_records.add(block).unwrap();
+
+    let high_att = Handle::new(doc.header.handle_seed + 0x50);
+    let high_seq = Handle::new(doc.header.handle_seed + 0x51);
+    let mut att = AttributeEntity::simple("TAG", "VAL");
+    att.common.handle = high_att;
+    let mut ins = Insert::new("SUBBLK", Vector3::ZERO);
+    ins.attributes.push(att);
+    ins.seqend_handle = Some(high_seq);
+    doc.add_entity(EntityType::Insert(ins)).unwrap();
+
+    // Force next_handle and HANDSEED below the folded ATTRIB/SEQEND handles.
+    doc.next_handle = high_att.value() - 2;
+    doc.header.handle_seed = high_att.value() - 2;
+    doc.synchronize_handle_allocator();
+    assert!(
+        doc.next_handle() > high_seq.value(),
+        "next_handle ({:#X}) must advance past folded ATTRIB/SEQEND ({:#X})",
+        doc.next_handle(),
+        high_seq.value()
+    );
+}
+
+#[test]
+fn object_writer_alloc_handle_never_collides_with_sub_entities_above_handseed() {
+    use crate::tables::BlockRecord;
+
+    let mut doc = CadDocument::with_version(DxfVersion::AC1024);
+    let mut block = BlockRecord::new("WBLK");
+    block.handle = doc.allocate_handle();
+    block.block_entity_handle = doc.allocate_handle();
+    block.block_end_handle = doc.allocate_handle();
+    doc.block_records.add(block).unwrap();
+
+    // INSERT 1 has a NULL-handle attribute so DwgObjectWriter::write_insert
+    // must call alloc_handle() for its ATTRIB and SEQEND.
+    let mut ins1 = Insert::new("WBLK", Vector3::ZERO);
+    ins1.attributes.push(AttributeEntity::simple("A", "1"));
+    let ins1_h = doc.add_entity(EntityType::Insert(ins1)).unwrap();
+
+    // INSERT 2 has ATTRIB and SEQEND sitting right at the stale HANDSEED.
+    let stale_seed = doc.header.handle_seed + 0x20;
+    let mut att2 = AttributeEntity::simple("B", "2");
+    att2.common.handle = Handle::new(stale_seed);
+    let mut ins2 = Insert::new("WBLK", Vector3::new(10.0, 0.0, 0.0));
+    ins2.attributes.push(att2);
+    ins2.seqend_handle = Some(Handle::new(stale_seed + 1));
+    let ins2_h = doc.add_entity(EntityType::Insert(ins2)).unwrap();
+
+    // Set HANDSEED right onto INSERT 2's ATTRIB handle so a writer that
+    // ignored folded sub-entities when seeding next_alloc_handle would collide.
+    doc.header.handle_seed = stale_seed;
+
+    let saved = read(DwgWriter::write_to_vec(&doc).unwrap());
+    let (h1_atts, h1_seq) = match saved.get_entity(ins1_h).unwrap() {
+        EntityType::Insert(i) => (
+            i.attributes.iter().map(|a| a.common.handle).collect::<Vec<_>>(),
+            i.seqend_handle.expect("ins1 seqend"),
+        ),
+        _ => panic!(),
+    };
+    let (h2_atts, h2_seq) = match saved.get_entity(ins2_h).unwrap() {
+        EntityType::Insert(i) => (
+            i.attributes.iter().map(|a| a.common.handle).collect::<Vec<_>>(),
+            i.seqend_handle.expect("ins2 seqend"),
+        ),
+        _ => panic!(),
+    };
+    assert_eq!(h2_atts, vec![Handle::new(stale_seed)]);
+    assert_eq!(h2_seq, Handle::new(stale_seed + 1));
+    assert!(!h1_atts.contains(&Handle::new(stale_seed)));
+    assert!(!h1_atts.contains(&Handle::new(stale_seed + 1)));
+    assert_ne!(h1_seq, Handle::new(stale_seed));
+    assert_ne!(h1_seq, Handle::new(stale_seed + 1));
+}
+
+#[test]
+fn block_header_entity_handles_preserves_source_order_on_add() {
+    let mut doc = CadDocument::with_version(DxfVersion::AC1024);
+    let l1 = line(&mut doc, 1.0);
+    let l2 = line(&mut doc, 2.0);
+    let l3 = line(&mut doc, 3.0);
+    let ms = doc.block_records.get("*Model_Space").unwrap().handle;
+    // Simulate a source file whose *Model_Space handle list order differs from
+    // record.entity_handles order, then add a new entity.
+    doc.block_entity_handles.insert(ms, vec![l3, l1, l2]);
+    let l4 = line(&mut doc, 4.0);
+    let record = doc.block_records.get("*Model_Space").unwrap();
+    let header_handles = doc.block_header_entity_handles(record, &record.entity_handles);
+    assert_eq!(header_handles, vec![l3, l1, l2, l4]);
+}
+
+#[test]
+fn dwg_load_synchronizes_next_handle_above_stale_handseed_objects() {
+    use crate::io::dwg::dwg_document_builder::DwgDocumentBuilder;
+    use crate::io::dwg::dwg_stream_readers::object_reader::DwgObjectReader;
+    use crate::io::dwg::dwg_stream_writers::DwgObjectWriter;
+    use crate::objects::XRecord;
+    use std::sync::Arc;
+
+    let mut doc = CadDocument::with_version(DxfVersion::AC1024);
+    let root = doc.header.named_objects_dict_handle;
+    let high_handle = Handle::new(0x500);
+    let mut xrec = XRecord::named("HIGH_REC");
+    xrec.handle = high_handle;
+    xrec.owner = root;
+    doc.objects.insert(high_handle, ObjectType::XRecord(xrec));
+    if let Some(ObjectType::Dictionary(d)) = doc.objects.get_mut(&root) {
+        d.add_entry("HIGH_REC", high_handle);
+    }
+
+    let (objects_buf, handle_map, _, _) = DwgObjectWriter::new(&doc).unwrap().write();
+    let map: super::SeededMap<u64, i64> = handle_map
+        .into_iter()
+        .map(|(h, off)| (h, i64::from(off)))
+        .collect();
+    let obj_reader = DwgObjectReader::with_handle_map(
+        Arc::new(objects_buf),
+        DxfVersion::AC1024,
+        map,
+        encoding_rs::WINDOWS_1252,
+    )
+    .unwrap();
+
+    // Simulate a source DWG whose header HANDSEED is stale (below high_handle).
+    let mut loaded = CadDocument::with_version(DxfVersion::AC1024);
+    loaded.header.handle_seed = 0x10;
+    let mut builder = DwgDocumentBuilder::new(obj_reader);
+    builder.set_capture_raw_records(true);
+    let _ = builder.build_with_stats(&mut loaded);
+
+    assert!(
+        loaded.next_handle() > high_handle.value(),
+        "next_handle ({:#X}) must exceed max source record handle ({:#X}) when HANDSEED was stale",
+        loaded.next_handle(),
+        high_handle.value()
+    );
+}

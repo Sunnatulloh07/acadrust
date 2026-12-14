@@ -2504,10 +2504,24 @@ impl CadDocument {
         if self.header.handle_seed > self.next_handle {
             self.next_handle = self.header.handle_seed;
         }
+        if self.next_handle == 0 {
+            self.next_handle = 1;
+        }
+        let candidate = Handle::new(self.next_handle);
+        if self.entity_index.contains_key(&candidate)
+            || self.objects.contains_key(&candidate)
+            || self.raw_records.contains_key(&self.next_handle)
+            || self.raw_record_owners.contains_key(&self.next_handle)
+        {
+            // Never hand out or collide with an existing handle, even when
+            // HANDSEED / next_handle are stale below existing entities,
+            // sub-entities, objects, or raw records.
+            self.synchronize_handle_allocator();
+        }
         let handle = Handle::new(self.next_handle);
-        self.next_handle += 1;
+        self.next_handle = self.next_handle.saturating_add(1);
         // Keep HANDSEED in sync — DWG header requires this to be ≥ next_handle
-        self.header.handle_seed = self.next_handle;
+        self.header.handle_seed = self.header.handle_seed.max(self.next_handle);
         handle
     }
 
@@ -2517,7 +2531,7 @@ impl CadDocument {
     /// of which call `allocate_handle()`. Synchronizing before a repair pass
     /// prevents freshly assigned handles from colliding with parsed records.
     pub(crate) fn synchronize_handle_allocator(&mut self) {
-        let mut next_handle = self.next_handle;
+        let mut next_handle = self.next_handle.max(1);
         macro_rules! include_handle {
             ($handle:expr) => {{
                 next_handle = next_handle.max($handle.value().saturating_add(1));
@@ -2552,6 +2566,46 @@ impl CadDocument {
         }
         for entity in &self.entities {
             include_handle!(entity.common().handle);
+            match entity.as_ref() {
+                EntityType::Insert(insert) => {
+                    for attribute in &insert.attributes {
+                        include_handle!(attribute.common.handle);
+                    }
+                    if let Some(seqend) = insert.seqend_handle {
+                        include_handle!(seqend);
+                    }
+                }
+                EntityType::Polyline2D(poly) => {
+                    for vertex in &poly.vertices {
+                        include_handle!(vertex.handle);
+                    }
+                    if let Some(seqend) = poly.seqend_handle {
+                        include_handle!(seqend);
+                    }
+                }
+                EntityType::Polyline3D(poly) => {
+                    for vertex in &poly.vertices {
+                        include_handle!(vertex.handle);
+                    }
+                }
+                EntityType::PolyfaceMesh(mesh) => {
+                    for vertex in &mesh.vertices {
+                        include_handle!(vertex.common.handle);
+                    }
+                    for face in &mesh.faces {
+                        include_handle!(face.common.handle);
+                    }
+                    if let Some(seqend) = mesh.seqend_handle {
+                        include_handle!(seqend);
+                    }
+                }
+                EntityType::PolygonMesh(mesh) => {
+                    for vertex in &mesh.vertices {
+                        include_handle!(vertex.common.handle);
+                    }
+                }
+                _ => {}
+            }
         }
         #[expect(clippy::iter_over_hash_type, reason = "takes a maximum")]
         for handle in self.objects.keys() {
@@ -2560,6 +2614,22 @@ impl CadDocument {
         #[expect(clippy::iter_over_hash_type, reason = "takes a maximum")]
         for object in self.objects.values() {
             include_handle!(object.intrinsic_handle());
+        }
+        #[expect(clippy::iter_over_hash_type, reason = "takes a maximum")]
+        for &handle in self.raw_records.keys() {
+            next_handle = next_handle.max(handle.saturating_add(1));
+        }
+        #[expect(clippy::iter_over_hash_type, reason = "takes a maximum")]
+        for (&child, &owner) in &self.raw_record_owners {
+            next_handle = next_handle.max(child.saturating_add(1));
+            next_handle = next_handle.max(owner.saturating_add(1));
+        }
+        #[expect(clippy::iter_over_hash_type, reason = "takes a maximum")]
+        for (owner, handles) in &self.block_entity_handles {
+            include_handle!(*owner);
+            for handle in handles {
+                include_handle!(*handle);
+            }
         }
 
         self.next_handle = next_handle;

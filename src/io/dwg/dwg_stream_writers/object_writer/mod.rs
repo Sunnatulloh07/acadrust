@@ -204,18 +204,8 @@ impl<'a> DwgObjectWriter<'a> {
         );
         let writer = DwgMergedWriter::with_encoding(version, dxf_version, encoding);
 
-        // Compute safe starting handle for allocation.
-        // document.header.handle_seed may be stale (e.g. DWG roundtrip
-        // without resolve_references), so scan all handles and use whichever
-        // value is higher.
-        let mut max_h = document.header.handle_seed;
-        for entity in document.entities() {
-            let h = entity.common().handle.value() + 1;
-            if h > max_h {
-                max_h = h;
-            }
-        }
-        for (handle, object) in crate::document::in_key_order(&document.objects) {
+        // Validate DataTable objects before serializing.
+        for (_, object) in crate::document::in_key_order(&document.objects) {
             if let ObjectType::ClassObject(ClassObject {
                 data: ClassObjectData::DataTable(table),
                 ..
@@ -223,78 +213,33 @@ impl<'a> DwgObjectWriter<'a> {
             {
                 table.validate()?;
             }
-            let h = handle.value() + 1;
+        }
+
+        let live_handles = Self::build_live_handles(document);
+
+        // Compute safe starting handle for allocation.
+        // document.header.handle_seed may be stale (e.g. DWG roundtrip
+        // without resolve_references), so scan every live handle (including
+        // folded ATTRIB/SEQEND/VERTEX sub-entities, table controls/entries,
+        // block markers, and objects) as well as captured raw records.
+        let mut max_h = document.header.handle_seed.max(1);
+        #[expect(clippy::iter_over_hash_type, reason = "takes a maximum")]
+        for &handle in &live_handles {
+            let h = handle.saturating_add(1);
             if h > max_h {
                 max_h = h;
             }
         }
-        for br in document.block_records.iter() {
-            let h = br.handle().value() + 1;
-            if h > max_h {
-                max_h = h;
-            }
-            // Also scan block entity and endblk entity handles:
-            // these are written verbatim by write_block_begin/write_block_end
-            // but are NOT part of document.entities(), so they would otherwise
-            // be missed and cause alloc_handle() to re-issue their handle values.
-            let h2 = br.block_entity_handle.value() + 1;
-            if h2 > max_h {
-                max_h = h2;
-            }
-            let h3 = br.block_end_handle.value() + 1;
-            if h3 > max_h {
-                max_h = h3;
-            }
-        }
-        for ly in document.layers.iter() {
-            let h = ly.handle().value() + 1;
+        #[expect(clippy::iter_over_hash_type, reason = "takes a maximum")]
+        for &handle in document.raw_records.keys() {
+            let h = handle.saturating_add(1);
             if h > max_h {
                 max_h = h;
             }
         }
-        for lt in document.line_types.iter() {
-            let h = lt.handle().value() + 1;
-            if h > max_h {
-                max_h = h;
-            }
-        }
-        for ts in document.text_styles.iter() {
-            let h = ts.handle().value() + 1;
-            if h > max_h {
-                max_h = h;
-            }
-        }
-        // Also scan the remaining table entries that were previously missed:
-        // app_ids, dim_styles, views, vports, ucss
-        for a in document.app_ids.iter() {
-            let h = a.handle().value() + 1;
-            if h > max_h {
-                max_h = h;
-            }
-        }
-        for ds in document.dim_styles.iter() {
-            let h = ds.handle().value() + 1;
-            if h > max_h {
-                max_h = h;
-            }
-        }
-        for v in document.views.iter() {
-            let h = v.handle().value() + 1;
-            if h > max_h {
-                max_h = h;
-            }
-        }
-        for vp in document.vports.iter() {
-            let h = vp.handle().value() + 1;
-            if h > max_h {
-                max_h = h;
-            }
-        }
-        for u in document.ucss.iter() {
-            let h = u.handle().value() + 1;
-            if h > max_h {
-                max_h = h;
-            }
+        #[expect(clippy::iter_over_hash_type, reason = "takes a maximum")]
+        for (&child, &owner) in &document.raw_record_owners {
+            max_h = max_h.max(child.saturating_add(1)).max(owner.saturating_add(1));
         }
 
         Ok(Self {
@@ -332,7 +277,7 @@ impl<'a> DwgObjectWriter<'a> {
                 document,
                 paper_space_block_handle(document),
             )),
-            live_handles: std::sync::Arc::new(Self::build_live_handles(document)),
+            live_handles: std::sync::Arc::new(live_handles),
         })
     }
 
@@ -347,16 +292,27 @@ impl<'a> DwgObjectWriter<'a> {
         let mut s: HashSet<u64> = HashSet::new();
         for e in document.entities() {
             s.insert(e.common().handle.value());
-            if let EntityType::Insert(i) = e {
-                for a in &i.attributes { s.insert(a.common.handle.value()); }
-                if let Some(h) = i.seqend_handle { s.insert(h.value()); }
-            }
-            if let EntityType::Polyline2D(p) = e {
-                s.extend(p.vertices.iter().map(|v| v.handle.value()));
-                if let Some(h) = p.seqend_handle { s.insert(h.value()); }
-            }
-            if let EntityType::Polyline3D(p) = e {
-                s.extend(p.vertices.iter().map(|v| v.handle.value()));
+            match e {
+                EntityType::Insert(i) => {
+                    for a in &i.attributes { s.insert(a.common.handle.value()); }
+                    if let Some(h) = i.seqend_handle { s.insert(h.value()); }
+                }
+                EntityType::Polyline2D(p) => {
+                    s.extend(p.vertices.iter().map(|v| v.handle.value()));
+                    if let Some(h) = p.seqend_handle { s.insert(h.value()); }
+                }
+                EntityType::Polyline3D(p) => {
+                    s.extend(p.vertices.iter().map(|v| v.handle.value()));
+                }
+                EntityType::PolyfaceMesh(m) => {
+                    s.extend(m.vertices.iter().map(|v| v.common.handle.value()));
+                    s.extend(m.faces.iter().map(|f| f.common.handle.value()));
+                    if let Some(h) = m.seqend_handle { s.insert(h.value()); }
+                }
+                EntityType::PolygonMesh(m) => {
+                    s.extend(m.vertices.iter().map(|v| v.common.handle.value()));
+                }
+                _ => {}
             }
         }
         #[expect(clippy::iter_over_hash_type, reason = "fills a set")]
@@ -368,6 +324,7 @@ impl<'a> DwgObjectWriter<'a> {
         macro_rules! tbl { ($t:expr) => { s.insert($t.handle().value()); for x in $t.iter() { s.insert(x.handle().value()); } } }
         tbl!(document.layers); tbl!(document.line_types); tbl!(document.text_styles); tbl!(document.block_records);
         tbl!(document.dim_styles); tbl!(document.app_ids); tbl!(document.views); tbl!(document.vports); tbl!(document.ucss);
+        tbl!(document.vx_table);
         for b in document.block_records.iter() { s.insert(b.block_entity_handle.value()); s.insert(b.block_end_handle.value()); }
         s
     }
