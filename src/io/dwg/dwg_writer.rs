@@ -39,6 +39,22 @@ use super::file_headers::{
 //  Public API
 // ════════════════════════════════════════════════════════════════════════════
 
+/// Options for a DWG save.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DwgWriteOptions {
+    /// Copy a record's source bytes when it is unchanged, and encode the rest.
+    ///
+    /// A record is copied when it was read with
+    /// [`DwgReadOptions::capture_raw_records`](crate::DwgReadOptions::capture_raw_records),
+    /// the target version is the version it was read from, and what it
+    /// decodes to now equals what it decoded to when read. A record that was
+    /// edited, added, or names a record that has since been deleted (a GROUP
+    /// or SORTENTSTABLE listing a deleted entity, a dictionary entry) is
+    /// encoded again. Deleted records are left out. Without captured records
+    /// this changes nothing.
+    pub preserve_unchanged_records: bool,
+}
+
 /// DWG binary file writer.
 ///
 /// Produces a complete DWG file from a [`CadDocument`].
@@ -54,14 +70,42 @@ impl DwgWriter {
     /// - An I/O error occurs
     /// - The document contains invalid data
     pub fn write_to_file<P: AsRef<Path>>(path: P, document: &CadDocument) -> Result<()> {
+        Self::write_to_file_with_options(path, document, &DwgWriteOptions::default())
+    }
+
+    /// Write a DWG file to the given path with the supplied options.
+    pub fn write_to_file_with_options<P: AsRef<Path>>(
+        path: P,
+        document: &CadDocument,
+        options: &DwgWriteOptions,
+    ) -> Result<()> {
         validate_unknown_records(document)?;
         let file = File::create(path)?;
         let writer = BufWriter::new(file);
-        Self::write_to_writer(writer, document)
+        Self::write_to_writer_with_options(writer, document, options)
     }
 
     /// Write a DWG file to any `Write + Seek` output.
-    pub fn write_to_writer<W: Write + Seek>(mut output: W, document: &CadDocument) -> Result<()> {
+    pub fn write_to_writer<W: Write + Seek>(output: W, document: &CadDocument) -> Result<()> {
+        Self::write_to_writer_with_options(output, document, &DwgWriteOptions::default())
+    }
+
+    /// Write a DWG file to a byte vector with the given options.
+    pub fn write_to_vec_with_options(
+        document: &CadDocument,
+        options: &DwgWriteOptions,
+    ) -> Result<Vec<u8>> {
+        let mut buffer = Cursor::new(Vec::new());
+        Self::write_to_writer_with_options(&mut buffer, document, options)?;
+        Ok(buffer.into_inner())
+    }
+
+    /// Write a DWG file to any `Write + Seek` output with the given options.
+    pub fn write_to_writer_with_options<W: Write + Seek>(
+        mut output: W,
+        document: &CadDocument,
+        options: &DwgWriteOptions,
+    ) -> Result<()> {
         validate_unknown_records(document)?;
         if document.version == DxfVersion::AC1009 {
             let bytes = crate::io::dwg::r12::write_document(document)?;
@@ -132,11 +176,11 @@ impl DwgWriter {
 
         validate_xdata_sizes(document)?;
         let result = if uses_ac21_format(version) {
-            write_ac21(&mut output, document, version)
+            write_ac21(&mut output, document, version, options.preserve_unchanged_records)
         } else if uses_paged_format(version) {
-            write_ac18(&mut output, document, version)
+            write_ac18(&mut output, document, version, options.preserve_unchanged_records)
         } else {
-            write_ac15(&mut output, document, version)
+            write_ac15(&mut output, document, version, options.preserve_unchanged_records)
         };
         if perf {
             diagnostic!(
@@ -185,14 +229,12 @@ impl DwgWriter {
         let in_dictionary = prepared.version < DxfVersion::AC1024;
         crate::objects::prepare_table_style_templates(&mut prepared, in_dictionary);
         prepare_book_colors(&mut prepared)?;
-        write_ac21_impl(&mut output, prepared.as_ref(), document.version, true)
+        write_ac21_impl(&mut output, prepared.as_ref(), document.version, true, false)
     }
 
     /// Write a DWG file to a byte vector (useful for testing).
     pub fn write_to_vec(document: &CadDocument) -> Result<Vec<u8>> {
-        let mut buffer = Cursor::new(Vec::new());
-        Self::write_to_writer(&mut buffer, document)?;
-        Ok(buffer.into_inner())
+        Self::write_to_vec_with_options(document, &DwgWriteOptions::default())
     }
 
     /// Records a DWG save of `document` writes as they are although readers
@@ -2047,6 +2089,7 @@ fn write_ac15<W: Write + Seek>(
     output: &mut W,
     document: &CadDocument,
     version: DxfVersion,
+    preserve_unchanged_records: bool,
 ) -> Result<()> {
     let mut fhw = DwgFileHeaderWriterAC15::new(version);
     // New documents do not carry source maintenance metadata. AC15 files use
@@ -2063,7 +2106,8 @@ fn write_ac15<W: Write + Seek>(
 
     // ── Phase 1: Compute objects FIRST to get handle map ──
     let objects_started = web_time::Instant::now();
-    let obj_writer = DwgObjectWriter::new(document)?;
+    let obj_writer = DwgObjectWriter::new(document)?
+        .with_preserve_unchanged_records(preserve_unchanged_records);
     let (
         obj_data,
         handle_map_u32,
@@ -2147,6 +2191,7 @@ fn write_ac18<W: Write + Seek>(
     output: &mut W,
     document: &CadDocument,
     version: DxfVersion,
+    preserve_unchanged_records: bool,
 ) -> Result<()> {
     // The maintenance-release version must match the value the AuxHeader
     // writes AND the file-header metadata byte, because readers gate the
@@ -2170,7 +2215,8 @@ fn write_ac18<W: Write + Seek>(
 
     // ── Phase 1: Compute objects FIRST to get handle map ──
     let objects_started = web_time::Instant::now();
-    let obj_writer = DwgObjectWriter::new(document)?;
+    let obj_writer = DwgObjectWriter::new(document)?
+        .with_preserve_unchanged_records(preserve_unchanged_records);
     let (
         obj_data,
         handle_map_u32,
@@ -2354,8 +2400,9 @@ fn write_ac21<W: Write + Seek>(
     output: &mut W,
     document: &CadDocument,
     version: DxfVersion,
+    preserve_unchanged_records: bool,
 ) -> Result<()> {
-    write_ac21_impl(output, document, version, false)
+    write_ac21_impl(output, document, version, false, preserve_unchanged_records)
 }
 
 fn write_ac21_impl<W: Write + Seek>(
@@ -2363,6 +2410,7 @@ fn write_ac21_impl<W: Write + Seek>(
     document: &CadDocument,
     version: DxfVersion,
     skip_lz77: bool,
+    preserve_unchanged_records: bool,
 ) -> Result<()> {
     // AC21 writer reserves 0x480 bytes at file start (0x80 metadata + 0x400 file header)
     let mut fhw = DwgFileHeaderWriterAC21::new(version, output)?;
@@ -2370,7 +2418,8 @@ fn write_ac21_impl<W: Write + Seek>(
 
     // ── Phase 1: Compute objects FIRST to get handle map ──
     let objects_started = web_time::Instant::now();
-    let obj_writer = DwgObjectWriter::new(document)?;
+    let obj_writer = DwgObjectWriter::new(document)?
+        .with_preserve_unchanged_records(preserve_unchanged_records);
     let (
         obj_data,
         handle_map_u32,

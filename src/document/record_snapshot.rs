@@ -1,0 +1,328 @@
+//! Read-time snapshot of every DWG record, for saving an edited drawing
+//! without re-encoding the records that were not touched.
+//!
+//! With [`crate::DwgReadOptions::capture_raw_records`] the reader keeps each
+//! record's source bytes (`raw_records`) and, here, the semantic value the
+//! record decoded to. A save with
+//! [`crate::DwgWriteOptions::preserve_unchanged_records`] copies a record's
+//! bytes only when its value now equals that snapshot, so an edit changes the
+//! records it touches and nothing else.
+use super::{CadDocument, SeededMap};
+use crate::entities::EntityType;
+use crate::objects::ObjectType;
+use crate::tables::{
+    AppId, BlockRecord, DimStyle, Layer, LineType, TextStyle, Ucs, VPort, View, VxTableRecord,
+};
+use crate::types::{DxfVersion, Handle};
+use std::collections::HashSet;
+use std::sync::Arc;
+
+#[cfg(test)]
+mod tests;
+
+/// The value one record decoded to.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum RecordValue {
+    Entity(Arc<EntityType>),
+    Object(Box<ObjectType>),
+    Layer(Box<Layer>),
+    TextStyle(Box<TextStyle>),
+    LineType(Box<LineType>),
+    View(Box<View>),
+    Ucs(Box<Ucs>),
+    VPort(Box<VPort>),
+    Vx(Box<VxTableRecord>),
+    AppId(Box<AppId>),
+    DimStyle(Box<DimStyle>),
+    BlockRecord(Box<BlockRecord>),
+    /// BLOCK and ENDBLK each depend on the owner and their own marker data.
+    Marker(Handle, Option<String>, Option<Arc<EntityType>>),
+    /// A table control record: the handles of the entries it lists.
+    Control(Vec<u64>),
+}
+
+/// What a record carries that the document keeps outside the value itself.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct RecordSide {
+    eed: Option<Vec<(u64, Vec<u8>)>>,
+    xdata: Option<crate::xdata::ExtendedData>,
+    xdictionary: Option<Handle>,
+    reactors: Option<Vec<Handle>>,
+    // R13–R2000 store neighboring handles in each entity record.
+    links: Option<(Handle, Handle)>,
+}
+
+pub(crate) type RecordSnapshot = (RecordValue, RecordSide);
+
+impl CadDocument {
+    /// Index INSERT and TABLE references for the block header's reverse links.
+    pub(crate) fn build_block_users(&self) -> std::collections::HashMap<Handle, Vec<Handle>> {
+        let mut users: std::collections::HashMap<Handle, Vec<Handle>> =
+            std::collections::HashMap::new();
+        for entity in self.entities() {
+            let record = match entity {
+                EntityType::Insert(insert) => {
+                    self.block_records.get(&insert.block_name).map(|r| r.handle)
+                }
+                EntityType::Table(table) => table
+                    .block_record_handle
+                    .or_else(|| self.block_records.get(&table.block_name).map(|r| r.handle)),
+                _ => None,
+            };
+            if let Some(record) = record.filter(|h| !h.is_null()) {
+                users
+                    .entry(record)
+                    .or_default()
+                    .push(entity.common().handle);
+            }
+        }
+        #[expect(
+            clippy::iter_over_hash_type,
+            reason = "each value is changed on its own"
+        )]
+        for list in users.values_mut() {
+            list.sort();
+        }
+        users
+    }
+
+    pub(crate) fn block_insert_handles(
+        &self,
+        record: &BlockRecord,
+        users: &std::collections::HashMap<Handle, Vec<Handle>>,
+    ) -> Vec<Handle> {
+        let mut out: Vec<Handle> = record
+            .insert_handles
+            .iter()
+            .copied()
+            .filter(|h| self.get_entity(*h).is_some())
+            .collect();
+        for h in users.get(&record.handle).into_iter().flatten() {
+            if !out.contains(h) {
+                out.push(*h);
+            }
+        }
+        out
+    }
+
+    /// The entity handles a block record's header lists: its live entities,
+    /// in source order while that still matches the live set. Empty for an
+    /// external reference.
+    pub(crate) fn block_header_entity_handles(
+        &self,
+        record: &BlockRecord,
+        live: &[Handle],
+    ) -> Vec<Handle> {
+        if record.flags.is_xref || record.flags.is_xref_overlay {
+            return Vec::new();
+        }
+        match self.block_entity_handles.get(&record.handle) {
+            Some(source) => {
+                let valid: HashSet<u64> = live.iter().map(|h| h.value()).collect();
+                let kept: Vec<Handle> = source
+                    .iter()
+                    .copied()
+                    .filter(|h| valid.contains(&h.value()))
+                    .collect();
+                if kept.len() == live.len() {
+                    kept
+                } else {
+                    live.to_vec()
+                }
+            }
+            None => live.to_vec(),
+        }
+    }
+
+    /// Every record the document would write, by handle, with its value.
+    fn record_values(&self) -> SeededMap<u64, RecordSnapshot> {
+        let mut out: SeededMap<u64, RecordSnapshot> = SeededMap::default();
+        let mut put = |handle: Handle, value: RecordValue| {
+            if handle.is_null() {
+                return;
+            }
+            let side = RecordSide {
+                eed: self.eed_by_handle.get(&handle).cloned(),
+                xdata: self.object_xdata.get(&handle).cloned(),
+                xdictionary: self.xdic_by_handle.get(&handle).copied(),
+                reactors: self.reactors_by_handle.get(&handle).cloned(),
+                links: None,
+            };
+            out.insert(handle.value(), (value, side));
+        };
+        // Mutable entity access uses Arc::make_mut, so the snapshot can share
+        // the existing allocation until the first edit.
+        for entity in &self.entities {
+            if matches!(
+                entity.as_ref(),
+                EntityType::Block(_) | EntityType::BlockEnd(_)
+            ) {
+                continue;
+            }
+            put(
+                entity.common().handle,
+                RecordValue::Entity(Arc::clone(entity)),
+            );
+        }
+        #[expect(clippy::iter_over_hash_type, reason = "builds a handle index")]
+        for (handle, object) in &self.objects {
+            if !self.is_unwritten_object(object) {
+                put(*handle, RecordValue::Object(Box::new(object.clone())));
+            }
+        }
+        let control = |mut handles: Vec<u64>| {
+            handles.sort_unstable();
+            RecordValue::Control(handles)
+        };
+        macro_rules! table {
+            ($table:expr, $variant:ident) => {
+                put(
+                    $table.handle(),
+                    control($table.iter().map(|e| e.handle.value()).collect()),
+                );
+                for entry in $table.iter() {
+                    put(entry.handle, RecordValue::$variant(Box::new(entry.clone())));
+                }
+            };
+        }
+        table!(self.layers, Layer);
+        table!(self.text_styles, TextStyle);
+        table!(self.line_types, LineType);
+        table!(self.views, View);
+        table!(self.ucss, Ucs);
+        table!(self.vports, VPort);
+        table!(self.vx_table, Vx);
+        table!(self.app_ids, AppId);
+        table!(self.dim_styles, DimStyle);
+        put(
+            self.block_records.handle(),
+            control(
+                self.block_records
+                    .iter()
+                    .map(|e| e.handle.value())
+                    .collect(),
+            ),
+        );
+        let users = self.build_block_users();
+        for record in self.block_records.iter() {
+            let mut header = Box::new(record.clone());
+            header
+                .entity_handles
+                .retain(|h| self.entity_index.contains_key(h));
+            header.entity_handles =
+                self.block_header_entity_handles(record, &header.entity_handles);
+            header.insert_handles = self.block_insert_handles(record, &users);
+            put(record.handle, RecordValue::BlockRecord(header));
+            for (h, name) in [
+                (record.block_entity_handle, Some(record.name.clone())),
+                (record.block_end_handle, None),
+            ] {
+                let marker = self
+                    .entity_index
+                    .get(&h)
+                    .map(|&i| Arc::clone(&self.entities[i]));
+                put(h, RecordValue::Marker(record.handle, name, marker));
+            }
+        }
+        if self.version < DxfVersion::AC1018 {
+            for record in self.block_records.iter() {
+                let mut live = record
+                    .entity_handles
+                    .iter()
+                    .copied()
+                    .filter(|h| self.entity_index.contains_key(h))
+                    .peekable();
+                let mut prev = Handle::NULL;
+                while let Some(handle) = live.next() {
+                    if let Some((_, side)) = out.get_mut(&handle.value()) {
+                        let next = live.peek().copied().unwrap_or(Handle::NULL);
+                        side.links = Some((prev, next));
+                    }
+                    prev = handle;
+                }
+            }
+        }
+        out
+    }
+
+    /// Keep what every record decodes to, for a later
+    /// [`unchanged_raw_records`](Self::unchanged_raw_records).
+    pub(crate) fn capture_record_snapshots(&mut self) {
+        self.record_snapshots = self.record_values();
+    }
+
+    /// Handles of the captured records that a save for `target` may copy as
+    /// they are: the record was written for `target`, still exists, still
+    /// decodes to what it did at read time, and names no record that is gone.
+    pub(crate) fn unchanged_raw_records(&self, target: DxfVersion) -> HashSet<u64> {
+        let now = self.record_values();
+        let gone = |h: &Handle| {
+            !h.is_null()
+                && self.record_snapshots.contains_key(&h.value())
+                && !now.contains_key(&h.value())
+        };
+        let mut keep = HashSet::new();
+        #[expect(clippy::iter_over_hash_type, reason = "builds a set")]
+        for (&handle, (_, raw)) in &self.raw_records {
+            if raw.version != target {
+                continue;
+            }
+            let (Some(then), Some(current)) =
+                (self.record_snapshots.get(&handle), now.get(&handle))
+            else {
+                continue;
+            };
+            if then != current {
+                continue;
+            }
+            let dangling = current.1.reactors.iter().flatten().any(gone)
+                || current.1.xdictionary.iter().any(gone)
+                || match &current.0 {
+                    RecordValue::Entity(e) => {
+                        let common = e.common();
+                        gone(&common.owner_handle)
+                            || common.reactors.iter().any(gone)
+                            || common.xdictionary_handle.iter().any(gone)
+                    }
+                    RecordValue::Object(o) => references_deleted_record(o, gone),
+                    RecordValue::BlockRecord(r) => gone(&r.layout),
+                    _ => false,
+                };
+            if !dangling {
+                keep.insert(handle);
+            }
+        }
+        // A child record is folded into its owner: both are copied or neither.
+        #[expect(clippy::iter_over_hash_type, reason = "removes owners from a set")]
+        for (&child, owner) in &self.raw_record_owners {
+            if self
+                .raw_records
+                .get(&child)
+                .is_none_or(|(_, raw)| raw.version != target)
+            {
+                keep.remove(owner);
+            }
+        }
+        #[expect(clippy::iter_over_hash_type, reason = "each child has one parent")]
+        for (&child, owner) in &self.raw_record_owners {
+            if keep.contains(owner) {
+                keep.insert(child);
+            }
+        }
+        keep
+    }
+}
+
+/// Sort keys are values, even when they happen to match a deleted handle.
+fn references_deleted_record(object: &ObjectType, gone: impl Fn(&Handle) -> bool) -> bool {
+    match object {
+        ObjectType::Group(g) => g.entities.iter().any(gone),
+        ObjectType::Dictionary(d) => d.entries.iter().any(|(_, h)| gone(h)),
+        ObjectType::DictionaryWithDefault(d) => {
+            gone(&d.default_handle) || d.entries.iter().any(|(_, h)| gone(h))
+        }
+        ObjectType::SortEntitiesTable(t) => t.entries().any(|e| gone(&e.entity_handle)),
+        ObjectType::XRecord(x) => x.object_references.iter().any(|r| gone(&r.handle)),
+        _ => false,
+    }
+}

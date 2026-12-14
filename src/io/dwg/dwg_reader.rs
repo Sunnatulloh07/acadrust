@@ -357,6 +357,14 @@ pub struct DwgReadOptions {
     /// byte for byte.
     #[cfg_attr(feature = "serde", serde(default))]
     pub skip_roundtrip_data: bool,
+    /// When `true`, every record of the file is kept as read (the source
+    /// bytes and what it decoded to), so that a save with
+    /// [`DwgWriteOptions::preserve_unchanged_records`](crate::DwgWriteOptions::preserve_unchanged_records)
+    /// can copy the records an edit did not touch. Costs memory in proportion
+    /// to the file. The `ACADRUST_RAW_ALL` environment variable also turns it
+    /// on, where the environment exists.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub capture_raw_records: bool,
 }
 
 impl Default for DwgReadOptions {
@@ -370,6 +378,7 @@ impl Default for DwgReadOptions {
             password: None,
             defer_solid_reference_point: false,
             skip_roundtrip_data: false,
+            capture_raw_records: false,
         }
     }
 }
@@ -1745,6 +1754,7 @@ impl<R: Read + Seek> DwgReader<R> {
                         let mut builder = crate::io::dwg::dwg_document_builder::DwgDocumentBuilder::new(obj_reader);
                         builder.set_failsafe(failsafe);
                         builder.set_skip_roundtrip_data(self.options.skip_roundtrip_data);
+                        builder.set_capture_raw_records(self.options.capture_raw_records);
                         if let Some(progress) = &self.progress {
                             builder.set_progress_callback(std::sync::Arc::clone(progress));
                         }
@@ -1945,6 +1955,10 @@ impl<R: Read + Seek> DwgReader<R> {
         }
         self.report_progress(1000);
         crate::document::sync_dimension_arrow_header(&mut document);
+        // AcDs bodies and round-trip data are restored after object decoding.
+        if self.options.capture_raw_records || std::env::var_os("ACADRUST_RAW_ALL").is_some() {
+            document.capture_record_snapshots();
+        }
         diagnostics.extend(std::mem::take(&mut self.pending_diagnostics));
         let source_sections =
             usize::from(handles_section_read).saturating_add(usize::from(objects_section_read));

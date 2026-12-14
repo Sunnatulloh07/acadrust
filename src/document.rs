@@ -126,6 +126,7 @@ pub(crate) mod handle_usage;
 pub use handle_reservation::{HandleReservation, HandleReservationError, HandleReservationIter};
 mod app_id_usage;
 mod legacy_header;
+mod record_snapshot;
 mod semantic_inventory;
 pub(crate) use dim_header::{
     apply_dimension_arrow_header, dimension_arrow_dxf_name, sync_dimension_arrow_header,
@@ -1498,11 +1499,8 @@ pub struct CadDocument {
     /// synthetic handle assigned to each imported row.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) r12_block_tags: HashMap<Handle, u32>,
-    /// Debug aid: every record of the source DWG, verbatim, keyed by handle
-    /// (type code, bytes). Only filled when `ACADRUST_RAW_ALL` is set in the
-    /// environment; the writer then re-emits these instead of re-serialising
-    /// so that a writer defect can be bisected by object type
-    /// (`ACADRUST_RAW_EXCLUDE`).
+    /// Source DWG records keyed by handle (type code, bytes). Includes all
+    /// records with `capture_raw_records` or the `ACADRUST_RAW_ALL` debug aid.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) raw_records: SeededMap<u64, (i16, Arc<crate::entities::RawRecord>)>,
     #[cfg_attr(feature = "serde", serde(skip))]
@@ -1511,6 +1509,11 @@ pub struct CadDocument {
     /// Exclusions must serialize each compound entity and its children together.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) raw_record_owners: SeededMap<u64, u64>,
+    /// What each captured record decoded to at read time, so a save can tell
+    /// the records that were not edited. Filled with `raw_records` by
+    /// `DwgReadOptions::capture_raw_records`.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) record_snapshots: SeededMap<u64, record_snapshot::RecordSnapshot>,
 
     /// `(handle, byte length, hash)` of SAB bodies when `raw_acds_data` was
     /// captured. Used to reject stale section passthrough after geometry edits.
@@ -1700,6 +1703,7 @@ impl CadDocument {
             raw_records: SeededMap::default(),
             original_objects: SeededMap::default(),
             raw_record_owners: SeededMap::default(),
+            record_snapshots: SeededMap::default(),
             raw_acds_fingerprint: Vec::new(),
             dwg_data_store_handles: HashSet::new(),
             section_view_style: None,

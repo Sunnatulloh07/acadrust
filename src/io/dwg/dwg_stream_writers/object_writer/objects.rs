@@ -390,6 +390,7 @@ impl<'a> DwgObjectWriter<'a> {
                     .filter(|dictionary| self.document.objects.contains_key(dictionary))
             });
             if self.document.original_objects.get(&handle) == Some(obj)
+                && !self.raw_excluded_handles.contains(&handle.value())
                 && effective_dictionary == source_dictionary
             {
                 if let Some((_, raw)) = self.document.raw_records.get(&handle.value()) {
@@ -1700,9 +1701,14 @@ impl<'a> DwgObjectWriter<'a> {
             }
         }
 
-        // Default entry handle
+        // The default may have been deleted along with its dictionary entry.
+        let default = if self.is_writable_object(&dict.default_handle) {
+            dict.default_handle
+        } else {
+            Handle::NULL
+        };
         self.writer
-            .write_handle(DwgReferenceType::HardPointer, dict.default_handle.value());
+            .write_handle(DwgReferenceType::HardPointer, default.value());
 
         self.register_object(dict.handle);
     }
@@ -2051,9 +2057,14 @@ impl<'a> DwgObjectWriter<'a> {
         self.writer
             .write_bit_short(if group.selectable { 1 } else { 0 });
 
-        // Entity handles
-        self.writer.write_bit_long(group.entities.len() as i32);
-        for h in &group.entities {
+        // Removing an entity can leave its handle in the group.
+        let members: Vec<_> = group
+            .entities
+            .iter()
+            .filter(|h| !h.is_null() && self.live_handles.contains(&h.value()))
+            .collect();
+        self.writer.write_bit_long(members.len() as i32);
+        for h in members {
             self.writer
                 .write_handle(DwgReferenceType::HardPointer, h.value());
         }

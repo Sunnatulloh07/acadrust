@@ -207,6 +207,7 @@ impl<'a> SemanticInventoryV1<'a> {
             raw_records: _,
             original_objects: _,
             raw_record_owners: _,
+            record_snapshots: _,
             dwg_data_store_handles: _,
             section_view_style: _,
             view_rep_refs: _,

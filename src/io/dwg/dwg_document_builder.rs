@@ -642,7 +642,7 @@ struct Pass2Chunk {
     pending_attributes: HashMap<u64, Vec<AttributeEntity>>,
     failures: Vec<RecordFailure>,
     leader_diagnostics: Vec<ReadDiagnostic>,
-    /// (handle, type code, merged bytes, handle bits) — only with ACADRUST_RAW_ALL.
+    /// Captured (handle, type code, merged bytes, handle bits).
     raw_records: Vec<(u64, i16, Vec<u8>, i64)>,
     /// Records that decoded into another record (vertices, SEQENDs,
     /// attributes) or into document state rather than an entity or object.
@@ -815,6 +815,8 @@ pub struct DwgDocumentBuilder {
     failsafe: bool,
     /// See [`crate::DwgReadOptions::skip_roundtrip_data`].
     skip_roundtrip_data: bool,
+    /// See [`crate::DwgReadOptions::capture_raw_records`].
+    capture_raw_records: bool,
     /// Notifications collected during building.
     notifications: NotificationCollection,
     /// Shared with `DwgReader`; reports the object-build portion of the
@@ -850,6 +852,7 @@ impl DwgDocumentBuilder {
             obj_reader,
             failsafe: false,
             skip_roundtrip_data: false,
+            capture_raw_records: false,
             notifications: NotificationCollection::new(),
             progress: None,
         }
@@ -861,6 +864,12 @@ impl DwgDocumentBuilder {
     /// instead of being silently lost.
     pub fn set_failsafe(&mut self, failsafe: bool) {
         self.failsafe = failsafe;
+    }
+
+    /// Keep every record as read for a later save that copies the unedited
+    /// ones (see [`crate::DwgReadOptions::capture_raw_records`]).
+    pub fn set_capture_raw_records(&mut self, capture: bool) {
+        self.capture_raw_records = capture;
     }
 
     /// Leave out the verbatim entity bytes kept for a byte-exact re-save
@@ -1229,7 +1238,7 @@ impl DwgDocumentBuilder {
         }
         self.report_progress(110);
         let pass1_started = web_time::Instant::now();
-        let capture_raw_pass1 = std::env::var_os("ACADRUST_RAW_ALL").is_some();
+        let capture_raw = self.capture_raw_records || std::env::var_os("ACADRUST_RAW_ALL").is_some();
 
         for &(handle, offset, raw_type_code, type_code) in &record_catalog {
             if is_table_type(type_code) {
@@ -1258,7 +1267,7 @@ impl DwgDocumentBuilder {
                         continue;
                     }
                 };
-                if capture_raw_pass1 {
+                if capture_raw {
                     document.raw_records.insert(
                         handle,
                         (
@@ -2389,7 +2398,6 @@ impl DwgDocumentBuilder {
 
         let pass2_total = pass2_records.len().max(1);
         let mut pass2_done = 0usize;
-        let capture_raw = std::env::var_os("ACADRUST_RAW_ALL").is_some();
         for batch in pass2_records.chunks(batch_size) {
             let decode_started = web_time::Instant::now();
             let chunks: Vec<Pass2Chunk> = map_chunks(batch, chunk_size, |records| {
@@ -4084,7 +4092,11 @@ impl DwgDocumentBuilder {
         document.original_objects = document
             .objects
             .iter()
-            .filter(|(handle, _)| document.raw_records.contains_key(&handle.value()))
+            .filter(|(handle, object)| {
+                use crate::objects::ObjectType;
+                matches!(object, ObjectType::DynamicBlock(_) | ObjectType::Associative(_))
+                    && document.raw_records.contains_key(&handle.value())
+            })
             .map(|(handle, object)| (*handle, object.clone()))
             .collect();
         if perf {

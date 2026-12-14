@@ -112,6 +112,7 @@ pub(super) fn census(d: &CadDocument) -> Result<u64> {
         raw_records: _,
         original_objects: _,
         raw_record_owners: _,
+        record_snapshots: _,
         raw_acds_fingerprint: _,
         dwg_data_store_handles: _,
         section_view_style: _,

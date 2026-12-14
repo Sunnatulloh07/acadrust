@@ -141,9 +141,11 @@ pub struct DwgObjectWriter<'a> {
     /// from more than one path): a duplicate handle is a hard DWG integrity
     /// error that strict audits reject, so register_* skips repeats.
     pub(super) registered_handles: HashSet<u64>,
-    /// Records selected for serialization by the raw-all exclusion filter.
+    /// Records that must bypass the individual raw record shortcuts.
     /// Shared with parallel entity writers so their passthrough decisions agree.
     pub(super) raw_excluded_handles: std::sync::Arc<HashSet<u64>>,
+    /// Select records by their read-time snapshots before serialization.
+    preserve_unchanged_records: bool,
     /// Owner handle overrides for extension dictionaries whose parent entity
     /// was re-allocated (e.g. ATTRIB children of INSERT).
     pub(super) owner_overrides: std::collections::HashMap<Handle, Handle>,
@@ -295,6 +297,7 @@ impl<'a> DwgObjectWriter<'a> {
             object_queue: VecDeque::new(),
             registered_handles: HashSet::new(),
             raw_excluded_handles: std::sync::Arc::new(HashSet::new()),
+            preserve_unchanged_records: false,
             prev_handle: None,
             next_handle: None,
             next_alloc_handle: max_h,
@@ -309,7 +312,7 @@ impl<'a> DwgObjectWriter<'a> {
             linetype_handles: std::collections::HashMap::new(),
             entity_layer_handles: foldhash::HashMap::default(),
             xdic_owner_index: std::sync::Arc::new(Self::build_xdic_owner_index(document)),
-            block_users: std::sync::Arc::new(Self::build_block_users(document)),
+            block_users: std::sync::Arc::new(document.build_block_users()),
             entity_modes: std::sync::Arc::new(Self::build_entity_modes(
                 document,
                 paper_space_block_handle(document),
@@ -318,53 +321,12 @@ impl<'a> DwgObjectWriter<'a> {
         })
     }
 
-    fn build_block_users(document: &CadDocument) -> std::collections::HashMap<Handle, Vec<Handle>> {
-        let mut users: std::collections::HashMap<Handle, Vec<Handle>> =
-            std::collections::HashMap::new();
-        for entity in document.entities() {
-            let record = match entity {
-                EntityType::Insert(insert) => document
-                    .block_records
-                    .get(&insert.block_name)
-                    .map(|r| r.handle),
-                EntityType::Table(table) => table.block_record_handle.or_else(|| {
-                    document
-                        .block_records
-                        .get(&table.block_name)
-                        .map(|r| r.handle)
-                }),
-                _ => None,
-            };
-            if let Some(record) = record.filter(|h| !h.is_null()) {
-                users
-                    .entry(record)
-                    .or_default()
-                    .push(entity.common().handle);
-            }
-        }
-        #[expect(clippy::iter_over_hash_type, reason = "each value is changed on its own")]
-        for list in users.values_mut() {
-            list.sort();
-        }
-        users
+    pub(crate) fn with_preserve_unchanged_records(mut self, preserve: bool) -> Self {
+        self.preserve_unchanged_records = preserve && !self.document.record_snapshots.is_empty();
+        self
     }
 
-    fn block_insert_handles(&self, record: &BlockRecord) -> Vec<Handle> {
-        let mut out: Vec<Handle> = record
-            .insert_handles
-            .iter()
-            .copied()
-            .filter(|h| self.document.get_entity(*h).is_some())
-            .collect();
-        for h in self.block_users.get(&record.handle).into_iter().flatten() {
-            if !out.contains(h) {
-                out.push(*h);
-            }
-        }
-        out
-    }
-
-    /// Index the fallback ownership lookup used by `extension_dictionary_handle`.
+    /// Handles available as targets of reactors, groups and draw-order entries.
     fn build_live_handles(document: &CadDocument) -> HashSet<u64> {
         let mut s: HashSet<u64> = HashSet::new();
         for e in document.entities() {
@@ -376,6 +338,9 @@ impl<'a> DwgObjectWriter<'a> {
             if let EntityType::Polyline2D(p) = e {
                 s.extend(p.vertices.iter().map(|v| v.handle.value()));
                 if let Some(h) = p.seqend_handle { s.insert(h.value()); }
+            }
+            if let EntityType::Polyline3D(p) = e {
+                s.extend(p.vertices.iter().map(|v| v.handle.value()));
             }
         }
         #[expect(clippy::iter_over_hash_type, reason = "fills a set")]
@@ -501,7 +466,7 @@ impl<'a> DwgObjectWriter<'a> {
             self.output.extend_from_slice(&0x0DCAi32.to_le_bytes());
         }
 
-        // Debug bisection aid (ACADRUST_RAW_ALL): re-emit source records verbatim.
+        // Register before normal serialization so each handle is written once.
         self.preregister_raw_records();
 
         // Enqueue root dictionary for later.
@@ -2020,28 +1985,8 @@ impl<'a> DwgObjectWriter<'a> {
                 .copied()
                 .filter(|h| self.document.entity_index.contains_key(h))
                 .collect();
-            let entity_handles_for_header = if is_xref {
-                Vec::new()
-            } else {
-                // Preserve the original order when it still matches the live set.
-                match self.document.block_entity_handles.get(&br.handle) {
-                    Some(orig) => {
-                        use std::collections::HashSet;
-                        let valid: HashSet<u64> = live_handles.iter().map(|h| h.value()).collect();
-                        let filtered: Vec<Handle> = orig
-                            .iter()
-                            .copied()
-                            .filter(|h| valid.contains(&h.value()))
-                            .collect();
-                        if filtered.len() == live_handles.len() {
-                            filtered
-                        } else {
-                            live_handles.clone()
-                        }
-                    }
-                    None => live_handles.clone(),
-                }
-            };
+            let entity_handles_for_header =
+                self.document.block_header_entity_handles(br, &live_handles);
             self.write_block_header_with_handles(br, &entity_handles_for_header);
             self.write_block_begin(br);
 
@@ -2237,6 +2182,7 @@ impl<'a> DwgObjectWriter<'a> {
             class_counts_complete: true,
             registered_handles: HashSet::with_capacity(handles.len()),
             raw_excluded_handles: std::sync::Arc::clone(&self.raw_excluded_handles),
+            preserve_unchanged_records: false,
             xdic_owner_index: std::sync::Arc::clone(&self.xdic_owner_index),
             block_users: std::sync::Arc::clone(&self.block_users),
             entity_modes: std::sync::Arc::clone(&self.entity_modes),
@@ -2385,7 +2331,12 @@ impl<'a> DwgObjectWriter<'a> {
         if self.version.r2000_plus() {
             // Insert count bytes: one non-zero byte per insert handle written
             // below, then a zero terminator.
-            for (i, _) in self.block_insert_handles(record).iter().enumerate() {
+            for (i, _) in self
+                .document
+                .block_insert_handles(record, &self.block_users)
+                .iter()
+                .enumerate()
+            {
                 let b = record
                     .insert_count_bytes
                     .get(i)
@@ -2455,7 +2406,7 @@ impl<'a> DwgObjectWriter<'a> {
         // desyncs the handle stream for any block that is referenced by an
         // insert, making ACAD discard the block record (eWrongObjectType).
         if self.version.r2000_plus() {
-            for ih in self.block_insert_handles(record) {
+            for ih in self.document.block_insert_handles(record, &self.block_users) {
                 self.writer
                     .write_handle(DwgReferenceType::SoftPointer, ih.value());
             }
@@ -2608,30 +2559,64 @@ impl<'a> DwgObjectWriter<'a> {
 
     // ── Object queue draining ───────────────────────────────────────
 
-    /// Debug bisection aid. When `ACADRUST_RAW_ALL` is set, every record the
-    /// reader captured from the source file (see `CadDocument::raw_records`)
-    /// is registered verbatim up front, so the normal serialisers are only
-    /// used for record types listed in `ACADRUST_RAW_EXCLUDE` (comma-separated
-    /// numeric DWG type codes or class DXF names, case-insensitive). The
-    /// duplicate-handle guards in `register_object` / `register_raw_object`
-    /// and the early return in `write_entity` keep the normal path from
-    /// emitting a second copy. Compound parents and children are excluded
-    /// together because their serializers also write their child records.
-    /// Only meaningful for an unmodified document written back to its own version.
+    /// Register unchanged records up front. The environment-only bisection
+    /// path still copies everything except the requested exclusions.
     fn preregister_raw_records(&mut self) {
-        if std::env::var_os("ACADRUST_RAW_ALL").is_none() || self.document.raw_records.is_empty() {
+        let debug = std::env::var_os("ACADRUST_RAW_ALL").is_some();
+        if (!self.preserve_unchanged_records && !debug) || self.document.raw_records.is_empty() {
             return;
         }
-        let exclude: Vec<String> = std::env::var("ACADRUST_RAW_EXCLUDE")
-            .unwrap_or_default()
-            .split(',')
-            .map(|s| s.trim().to_ascii_uppercase())
-            .filter(|s| !s.is_empty())
-            .collect();
         let mut handles: Vec<u64> = self.document.raw_records.keys().copied().collect();
         handles.sort_unstable();
         let mut excluded_handles = HashSet::new();
-        for &h in &handles {
+        if self.preserve_unchanged_records {
+            let keep = self.document.unchanged_raw_records(self.dxf_version);
+            excluded_handles.extend(handles.iter().copied().filter(|h| !keep.contains(h)));
+        }
+        let mut exclude = Vec::new();
+        if debug {
+            exclude = std::env::var("ACADRUST_RAW_EXCLUDE")
+                .unwrap_or_default()
+                .split(',')
+                .map(|s| s.trim().to_ascii_uppercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            self.exclude_debug_records(&handles, &exclude, &mut excluded_handles);
+        }
+        self.raw_excluded_handles = std::sync::Arc::new(excluded_handles);
+
+        let (mut registered, mut excluded, mut skipped) = (0usize, 0usize, 0usize);
+        for h in handles {
+            let (_, raw) = &self.document.raw_records[&h];
+            if raw.version != self.dxf_version {
+                skipped += 1;
+                continue;
+            }
+            if self.raw_excluded_handles.contains(&h) {
+                excluded += 1;
+                continue;
+            }
+            self.next_alloc_handle = self.next_alloc_handle.max(h.saturating_add(1));
+            self.register_raw_object(Handle::from(h), &raw.data, raw.handle_bits);
+            if let Some(entity) = self.document.get_entity(Handle::from(h)) {
+                self.queue_raw_entity_sab(entity);
+            }
+            registered += 1;
+        }
+        if debug {
+            diagnostic!(
+                "[acadrust raw-all] registered={registered} excluded={excluded} version-skipped={skipped} exclude={exclude:?}"
+            );
+        }
+    }
+
+    fn exclude_debug_records(
+        &self,
+        handles: &[u64],
+        exclude: &[String],
+        excluded_handles: &mut HashSet<u64>,
+    ) {
+        for &h in handles {
             let (type_code, raw) = &self.document.raw_records[&h];
             if raw.version != self.dxf_version {
                 continue;
@@ -2692,28 +2677,6 @@ impl<'a> DwgObjectWriter<'a> {
                 excluded_handles.insert(child);
             }
         }
-        self.raw_excluded_handles = std::sync::Arc::new(excluded_handles);
-
-        let (mut registered, mut excluded, mut skipped) = (0usize, 0usize, 0usize);
-        for h in handles {
-            let (_, raw) = &self.document.raw_records[&h];
-            if raw.version != self.dxf_version {
-                skipped += 1;
-                continue;
-            }
-            if self.raw_excluded_handles.contains(&h) {
-                excluded += 1;
-                continue;
-            }
-            self.register_raw_object(Handle::from(h), &raw.data, raw.handle_bits);
-            if let Some(entity) = self.document.get_entity(Handle::from(h)) {
-                self.queue_raw_entity_sab(entity);
-            }
-            registered += 1;
-        }
-        diagnostic!(
-            "[acadrust raw-all] registered={registered} excluded={excluded} version-skipped={skipped} exclude={exclude:?}"
-        );
     }
 
     /// Drain the object queue, writing each non-graphical object.
