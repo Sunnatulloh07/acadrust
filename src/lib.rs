@@ -286,7 +286,8 @@ pub use layer_state::{LayerState, LayerStateLayer, LayerStateMask};
 
 // Re-export I/O types
 pub use io::dwg::{
-    DwgReadOptions, DwgReader, DwgWriteDiagnostic, DwgWriteOptions, DwgWriter, MeshFaceBudget,
+    DwgEncodeReason, DwgReadOptions, DwgReader, DwgWriteDiagnostic, DwgWriteOptions,
+    DwgWriteReport, DwgWriteTypeReport, DwgWriter, MeshFaceBudget,
 };
 pub use io::dxf::{DxfOmission, DxfReader, DxfReaderConfiguration, DxfWriter};
 pub use io::read::{

@@ -146,6 +146,15 @@ pub struct DwgObjectWriter<'a> {
     pub(super) raw_excluded_handles: std::sync::Arc<HashSet<u64>>,
     /// Select records by their read-time snapshots before serialization.
     preserve_unchanged_records: bool,
+    /// Whether the caller asked for `preserve_unchanged_records` (even if no
+    /// read-time snapshots were captured).
+    preserve_requested: bool,
+    /// Records copied verbatim: `(handle, dwg_type_code)`.
+    pub(super) verbatim_records: Vec<(u64, i16)>,
+    /// Records encoded by the writer: `(handle, dwg_type_code)`.
+    pub(super) encoded_records: Vec<(u64, i16)>,
+    /// Per-handle reason why a captured record was not copied verbatim.
+    raw_encode_reasons: std::collections::HashMap<u64, crate::io::dwg::DwgEncodeReason>,
     /// Owner handle overrides for extension dictionaries whose parent entity
     /// was re-allocated (e.g. ATTRIB children of INSERT).
     pub(super) owner_overrides: std::collections::HashMap<Handle, Handle>,
@@ -179,6 +188,8 @@ struct ParallelEntityBatch {
     registered_handles: HashSet<u64>,
     class_instance_counts: HashMap<i16, i32>,
     class_counts_complete: bool,
+    verbatim_records: Vec<(u64, i16)>,
+    encoded_records: Vec<(u64, i16)>,
 }
 
 impl<'a> DwgObjectWriter<'a> {
@@ -298,6 +309,10 @@ impl<'a> DwgObjectWriter<'a> {
             registered_handles: HashSet::new(),
             raw_excluded_handles: std::sync::Arc::new(HashSet::new()),
             preserve_unchanged_records: false,
+            preserve_requested: false,
+            verbatim_records: Vec::new(),
+            encoded_records: Vec::new(),
+            raw_encode_reasons: std::collections::HashMap::new(),
             prev_handle: None,
             next_handle: None,
             next_alloc_handle: max_h,
@@ -322,6 +337,7 @@ impl<'a> DwgObjectWriter<'a> {
     }
 
     pub(crate) fn with_preserve_unchanged_records(mut self, preserve: bool) -> Self {
+        self.preserve_requested = preserve;
         self.preserve_unchanged_records = preserve && !self.document.record_snapshots.is_empty();
         self
     }
@@ -449,6 +465,22 @@ impl<'a> DwgObjectWriter<'a> {
     /// collected into `sab_entries` for writing into the `AcDb:AcDsPrototype_1b`
     /// section.
     pub(crate) fn write_with_class_metadata(
+        self,
+    ) -> (
+        Vec<u8>,
+        Vec<(u64, u32)>,
+        Option<BoundingBox3D>,
+        Vec<(Handle, Vec<u8>)>,
+        HashMap<i16, i32>,
+        bool,
+    ) {
+        let (output, handles, extents, sab_entries, counts, complete, _) = self.write_with_report();
+        (output, handles, extents, sab_entries, counts, complete)
+    }
+
+    /// Write all objects and return the encoded records, class metadata, and a
+    /// [`crate::io::dwg::DwgWriteReport`] summarizing per-type preservation.
+    pub(crate) fn write_with_report(
         mut self,
     ) -> (
         Vec<u8>,
@@ -457,6 +489,7 @@ impl<'a> DwgObjectWriter<'a> {
         Vec<(Handle, Vec<u8>)>,
         HashMap<i16, i32>,
         bool,
+        crate::io::dwg::DwgWriteReport,
     ) {
         // Compute model space extents for VPort view adjustment
         self.model_space_extents = self.compute_model_space_extents();
@@ -567,6 +600,8 @@ impl<'a> DwgObjectWriter<'a> {
         // ── Drain object queue ──────────────────────────────────
         self.write_objects();
 
+        let report = self.build_write_report();
+
         (
             self.output,
             self.handle_map,
@@ -574,7 +609,98 @@ impl<'a> DwgObjectWriter<'a> {
             self.sab_entries,
             self.class_instance_counts,
             self.class_counts_complete,
+            report,
         )
+    }
+
+    pub(super) fn raw_record_type_code(&self, handle: u64, raw_data: &[u8]) -> i16 {
+        if let Some((type_code, _)) = self.document.raw_records.get(&handle) {
+            return *type_code;
+        }
+        let prefix = raw_data[..raw_data.len().min(4)].to_vec();
+        let mut reader = crate::io::dwg::dwg_stream_readers::bit_reader::DwgBitReader::new(
+            prefix,
+            self.version,
+            self.dxf_version,
+        );
+        reader.read_object_type()
+    }
+
+    fn report_type_name(&self, type_code: i16) -> String {
+        if type_code >= 500 {
+            self.document
+                .classes
+                .iter()
+                .find(|c| c.class_number == type_code)
+                .map(|c| c.dxf_name.clone())
+                .unwrap_or_else(|| format!("DWG_OBJ_{type_code}"))
+        } else {
+            crate::io::dwg::dwg_stream_readers::object_reader::common::fixed_type_name(type_code)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("DWG_OBJ_{type_code}"))
+        }
+    }
+
+    fn build_write_report(&self) -> crate::io::dwg::DwgWriteReport {
+        use crate::io::dwg::{DwgEncodeReason, DwgWriteReport, DwgWriteTypeReport};
+        use std::collections::BTreeMap;
+
+        let mut by_code: BTreeMap<i16, DwgWriteTypeReport> = BTreeMap::new();
+        let make_slot = |type_code: i16| DwgWriteTypeReport {
+            type_code,
+            name: self.report_type_name(type_code),
+            verbatim: 0,
+            encoded: BTreeMap::new(),
+            dropped: 0,
+        };
+
+        for &(_, type_code) in &self.verbatim_records {
+            by_code
+                .entry(type_code)
+                .or_insert_with(|| make_slot(type_code))
+                .verbatim += 1;
+        }
+        for &(handle, type_code) in &self.encoded_records {
+            let reason = if let Some((_, raw)) = self.document.raw_records.get(&handle) {
+                if raw.version != self.dxf_version {
+                    DwgEncodeReason::Version
+                } else if !self.preserve_requested {
+                    DwgEncodeReason::PreserveDisabled
+                } else if let Some(&r) = self.raw_encode_reasons.get(&handle) {
+                    r
+                } else if self.document.record_snapshots.is_empty() {
+                    DwgEncodeReason::NoRaw
+                } else {
+                    DwgEncodeReason::SnapshotChanged
+                }
+            } else {
+                DwgEncodeReason::NoRaw
+            };
+            *by_code
+                .entry(type_code)
+                .or_insert_with(|| make_slot(type_code))
+                .encoded
+                .entry(reason)
+                .or_default() += 1;
+        }
+        let mut raw_handles: Vec<(u64, i16)> = self
+            .document
+            .raw_records
+            .iter()
+            .map(|(&h, &(tc, _))| (h, tc))
+            .collect();
+        raw_handles.sort_unstable_by_key(|&(h, _)| h);
+        for (handle, type_code) in raw_handles {
+            if !self.registered_handles.contains(&handle) {
+                by_code
+                    .entry(type_code)
+                    .or_insert_with(|| make_slot(type_code))
+                    .dropped += 1;
+            }
+        }
+        DwgWriteReport {
+            types: by_code.into_values().collect(),
+        }
     }
 
     /// Whether this version stores ACIS data externally (AcDsPrototype_1b section)
@@ -2183,6 +2309,10 @@ impl<'a> DwgObjectWriter<'a> {
             registered_handles: HashSet::with_capacity(handles.len()),
             raw_excluded_handles: std::sync::Arc::clone(&self.raw_excluded_handles),
             preserve_unchanged_records: false,
+            preserve_requested: self.preserve_requested,
+            verbatim_records: Vec::new(),
+            encoded_records: Vec::new(),
+            raw_encode_reasons: std::collections::HashMap::new(),
             xdic_owner_index: std::sync::Arc::clone(&self.xdic_owner_index),
             block_users: std::sync::Arc::clone(&self.block_users),
             entity_modes: std::sync::Arc::clone(&self.entity_modes),
@@ -2203,6 +2333,8 @@ impl<'a> DwgObjectWriter<'a> {
             registered_handles: worker.registered_handles,
             class_instance_counts: worker.class_instance_counts,
             class_counts_complete: worker.class_counts_complete,
+            verbatim_records: worker.verbatim_records,
+            encoded_records: worker.encoded_records,
         }
     }
 
@@ -2229,6 +2361,8 @@ impl<'a> DwgObjectWriter<'a> {
             *self.class_instance_counts.entry(class_number).or_default() += count;
         }
         self.class_counts_complete &= batch.class_counts_complete;
+        self.verbatim_records.extend(batch.verbatim_records);
+        self.encoded_records.extend(batch.encoded_records);
     }
 
     /// Write a BLOCK_HEADER (block record) object with explicit entity handles.
@@ -2570,7 +2704,8 @@ impl<'a> DwgObjectWriter<'a> {
         handles.sort_unstable();
         let mut excluded_handles = HashSet::new();
         if self.preserve_unchanged_records {
-            let keep = self.document.unchanged_raw_records(self.dxf_version);
+            let (keep, reasons) = self.document.classify_raw_records(self.dxf_version);
+            self.raw_encode_reasons = reasons;
             excluded_handles.extend(handles.iter().copied().filter(|h| !keep.contains(h)));
         }
         let mut exclude = Vec::new();

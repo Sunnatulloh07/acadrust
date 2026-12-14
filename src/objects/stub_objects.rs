@@ -439,7 +439,10 @@ impl VisualStyle {
     }
 }
 
-pub(crate) fn store_visual_style_roundtrip(document: &mut crate::document::CadDocument) {
+pub(crate) fn store_visual_style_roundtrip_except(
+    document: &mut crate::document::CadDocument,
+    keep: &std::collections::HashSet<u64>,
+) {
     use crate::objects::{ObjectType, XRecordEntry, XRecordValue};
     use crate::types::DxfVersion;
     if !(DxfVersion::AC1018..DxfVersion::AC1024).contains(&document.version) {
@@ -450,6 +453,22 @@ pub(crate) fn store_visual_style_roundtrip(document: &mut crate::document::CadDo
         .iter()
         .filter_map(|(handle, object)| match object {
             ObjectType::VisualStyle(style) if style.properties.len() >= 58 => {
+                // If both the visual style and its existing round-trip XRecord
+                // are unchanged same-version source records, leave them intact
+                // so preserve_unchanged_records copies them verbatim.
+                if keep.contains(&handle.value()) {
+                    let roundtrip = document
+                        .extension_dictionary_handle(*handle)
+                        .and_then(|dict| match document.objects.get(&dict) {
+                            Some(ObjectType::Dictionary(entries)) => {
+                                entries.get("ACAD_XREC_ROUNDTRIP")
+                            }
+                            _ => None,
+                        });
+                    if roundtrip.is_some_and(|r| keep.contains(&r.value())) {
+                        return None;
+                    }
+                }
                 Some((*handle, style.properties.clone()))
             }
             _ => None,

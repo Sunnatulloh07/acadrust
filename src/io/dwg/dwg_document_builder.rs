@@ -1810,6 +1810,34 @@ impl DwgDocumentBuilder {
         {
             document.layers.remove("0");
         }
+        // Clear pre-seeded table defaults whenever the file supplies that table,
+        // so synthetic entries absent from the source (e.g. AcadAnnotative,
+        // AcCmTransparency, AcAecLayerStandard, or Standard dim/text styles in
+        // ISO drawings) do not survive, allocate handles, or bump HANDSEED.
+        if parsed_entries
+            .iter()
+            .any(|entry| matches!(entry, ParsedEntry::AppId(..)))
+        {
+            document.app_ids.clear();
+        }
+        if parsed_entries
+            .iter()
+            .any(|entry| matches!(entry, ParsedEntry::DimStyle(..)))
+        {
+            document.dim_styles.clear();
+        }
+        if parsed_entries
+            .iter()
+            .any(|entry| matches!(entry, ParsedEntry::Style(..)))
+        {
+            document.text_styles.clear();
+        }
+        if parsed_entries
+            .iter()
+            .any(|entry| matches!(entry, ParsedEntry::Ltype(..)))
+        {
+            document.line_types.clear();
+        }
         for entry in &parsed_entries {
             match entry {
                 ParsedEntry::Layer(h, data) => {
@@ -4581,6 +4609,9 @@ impl DwgDocumentBuilder {
                     e.horizontal_direction = data.horizontal_direction;
                     if data.insert.block_handle != 0 {
                         e.block_record_handle = Some(Handle::from(data.insert.block_handle));
+                        if let Some(name) = maps.blocks.get(&data.insert.block_handle) {
+                            e.block_name = name.clone();
+                        }
                     }
                     if data.style_handle != 0 {
                         e.table_style_handle = Some(Handle::from(data.style_handle));

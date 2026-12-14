@@ -78,9 +78,47 @@ fn reflexive_eq<T: PartialEq + std::fmt::Debug>(a: &T, b: &T) -> bool {
     non_reflexive && format!("{a:?}") == format!("{b:?}")
 }
 
+fn format_value_for_reflexive_eq(value: &RecordValue) -> String {
+    let strip = |entity: &EntityType| {
+        let mut copy = entity.clone();
+        copy.common_mut().raw_record = None;
+        if let EntityType::Insert(insert) = &mut copy {
+            for att in &mut insert.attributes {
+                att.common.raw_record = None;
+            }
+        }
+        copy
+    };
+    match value {
+        RecordValue::Entity(SnapshotEntity(entity)) => format!("{:?}", strip(entity)),
+        RecordValue::Marker(owner, name, Some(SnapshotEntity(entity))) => {
+            format!("Marker({owner:?}, {name:?}, {:?})", strip(entity))
+        }
+        other => format!("{other:?}"),
+    }
+}
+
+fn reflexive_value_eq(a: &RecordValue, b: &RecordValue) -> bool {
+    if a == b {
+        return true;
+    }
+    // `SnapshotEntity::eq` short-circuits on `Arc::ptr_eq`, so `a != a` would
+    // be `false` even when an entity contains NaN; inspect the inner entity
+    // directly when the Arc was detached without modifying any value.
+    #[expect(clippy::eq_op, reason = "detects NaN fields in an unchanged snapshot")]
+    let non_reflexive = match a {
+        RecordValue::Entity(SnapshotEntity(entity)) => entity.as_ref() != entity.as_ref(),
+        RecordValue::Marker(_, _, Some(SnapshotEntity(entity))) => {
+            entity.as_ref() != entity.as_ref()
+        }
+        other => other != other,
+    };
+    non_reflexive && format_value_for_reflexive_eq(a) == format_value_for_reflexive_eq(b)
+}
+
 impl PartialEq for RecordSnapshot {
     fn eq(&self, other: &Self) -> bool {
-        reflexive_eq(&self.0, &other.0) && reflexive_eq(&self.1, &other.1)
+        reflexive_value_eq(&self.0, &other.0) && reflexive_eq(&self.1, &other.1)
     }
 }
 
@@ -285,6 +323,20 @@ impl CadDocument {
     /// they are: the record was written for `target`, still exists, still
     /// decodes to what it did at read time, and names no record that is gone.
     pub(crate) fn unchanged_raw_records(&self, target: DxfVersion) -> HashSet<u64> {
+        self.classify_raw_records(target).0
+    }
+
+    /// Partition `self.raw_records` into the handles that can be copied
+    /// verbatim for `target` and the reason each excluded handle cannot be.
+    pub(crate) fn classify_raw_records(
+        &self,
+        target: DxfVersion,
+    ) -> (
+        HashSet<u64>,
+        std::collections::HashMap<u64, crate::io::dwg::DwgEncodeReason>,
+    ) {
+        use crate::io::dwg::DwgEncodeReason;
+
         let now = self.record_values();
         let gone = |h: &Handle| {
             !h.is_null()
@@ -292,17 +344,29 @@ impl CadDocument {
                 && !now.contains_key(&h.value())
         };
         let mut keep = HashSet::new();
-        #[expect(clippy::iter_over_hash_type, reason = "builds a set")]
+        let mut reasons = std::collections::HashMap::new();
+        #[expect(clippy::iter_over_hash_type, reason = "builds a set and map")]
         for (&handle, (_, raw)) in &self.raw_records {
             if raw.version != target {
+                reasons.insert(handle, DwgEncodeReason::Version);
                 continue;
             }
-            let (Some(then), Some(current)) =
-                (self.record_snapshots.get(&handle), now.get(&handle))
-            else {
+            if self.raw_record_owners.contains_key(&handle) {
+                // Folded child records follow their parent below.
+                continue;
+            }
+            let Some(then) = self.record_snapshots.get(&handle) else {
+                reasons.insert(handle, DwgEncodeReason::SnapshotChanged);
+                continue;
+            };
+            let Some(current) = now.get(&handle) else {
+                // Record was removed or is unwritten; if emitted by some path,
+                // mark as snapshot-changed (otherwise it is counted as dropped).
+                reasons.insert(handle, DwgEncodeReason::SnapshotChanged);
                 continue;
             };
             if then != current {
+                reasons.insert(handle, DwgEncodeReason::SnapshotChanged);
                 continue;
             }
             let dangling = current.1.reactors.iter().flatten().any(gone)
@@ -318,28 +382,39 @@ impl CadDocument {
                     RecordValue::BlockRecord(r) => gone(&r.layout),
                     _ => false,
                 };
-            if !dangling {
+            if dangling {
+                reasons.insert(handle, DwgEncodeReason::ReferencesDeleted);
+            } else {
                 keep.insert(handle);
             }
         }
         // A child record is folded into its owner: both are copied or neither.
         #[expect(clippy::iter_over_hash_type, reason = "removes owners from a set")]
-        for (&child, owner) in &self.raw_record_owners {
-            if self
-                .raw_records
-                .get(&child)
-                .is_none_or(|(_, raw)| raw.version != target)
-            {
-                keep.remove(owner);
+        for (&child, &owner) in &self.raw_record_owners {
+            match self.raw_records.get(&child) {
+                None => {
+                    if keep.remove(&owner) {
+                        reasons.insert(owner, DwgEncodeReason::Compound);
+                    }
+                }
+                Some((_, raw)) if raw.version != target => {
+                    reasons.insert(child, DwgEncodeReason::Version);
+                    if keep.remove(&owner) {
+                        reasons.insert(owner, DwgEncodeReason::Compound);
+                    }
+                }
+                Some(_) => {}
             }
         }
         #[expect(clippy::iter_over_hash_type, reason = "each child has one parent")]
         for (&child, owner) in &self.raw_record_owners {
             if keep.contains(owner) {
                 keep.insert(child);
+            } else {
+                reasons.entry(child).or_insert(DwgEncodeReason::Compound);
             }
         }
-        keep
+        (keep, reasons)
     }
 }
 

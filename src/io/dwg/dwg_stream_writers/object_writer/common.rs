@@ -231,11 +231,14 @@ impl<'a> DwgObjectWriter<'a> {
         //    section data (which includes the 0x0DCA marker for R2004+).
         //    The Handles section (Object Map / Address Table) uses these
         //    offsets for handle → object lookup.
+        let type_code = self.pending_type_code.take();
         if !handle.is_null() {
             self.handle_map.push((handle.value(), pos));
+            self.encoded_records
+                .push((handle.value(), type_code.unwrap_or(0)));
         }
 
-        if let Some(type_code) = self.pending_type_code.take().filter(|code| *code >= 500) {
+        if let Some(type_code) = type_code.filter(|code| *code >= 500) {
             *self.class_instance_counts.entry(type_code).or_default() += 1;
         }
 
@@ -275,6 +278,8 @@ impl<'a> DwgObjectWriter<'a> {
         // Handle → offset mapping
         if !handle.is_null() {
             self.handle_map.push((handle.value(), pos));
+            let type_code = self.raw_record_type_code(handle.value(), raw_data);
+            self.verbatim_records.push((handle.value(), type_code));
         }
 
         // No need to reset writer — we didn't use it

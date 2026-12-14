@@ -1312,12 +1312,15 @@ fn fill_row_borders_from_cell_styles(style: &mut TableStyle) {
     }
 }
 
-pub(crate) fn store_table_style_roundtrip(document: &mut crate::document::CadDocument) {
+pub(crate) fn store_table_style_roundtrip_except(
+    document: &mut crate::document::CadDocument,
+    keep: &std::collections::HashSet<u64>,
+) {
     use crate::types::DxfVersion;
     if document.version >= DxfVersion::AC1024 {
         return;
     }
-    store_cell_style_maps(document);
+    store_cell_style_maps(document, keep);
 }
 
 /// A DXF file keeps a table style's named cell styles in its extension
@@ -1352,11 +1355,14 @@ pub(crate) fn prepare_table_style_cell_maps(
         })
     });
     if stale {
-        store_cell_style_maps(document.to_mut());
+        store_cell_style_maps(document.to_mut(), &std::collections::HashSet::new());
     }
 }
 
-fn store_cell_style_maps(document: &mut crate::document::CadDocument) {
+fn store_cell_style_maps(
+    document: &mut crate::document::CadDocument,
+    keep: &std::collections::HashSet<u64>,
+) {
     use crate::objects::{
         CellStyleMap, DataObject, DataObjectData, ObjectType, XRecordEntry, XRecordValue,
     };
@@ -1366,20 +1372,40 @@ fn store_cell_style_maps(document: &mut crate::document::CadDocument) {
         .objects
         .iter()
         .filter_map(|(handle, object)| match object {
-            ObjectType::TableStyle(style) if !style.modern_overrides.is_empty() => Some((
-                *handle,
-                style
-                    .modern_overrides
-                    .iter()
-                    .map(|(_, cell)| cell.clone())
-                    .collect::<Vec<_>>(),
-                [
-                    &style.data_row_style,
-                    &style.title_row_style,
-                    &style.header_row_style,
-                ]
-                .map(|row| (row.data_type, row.unit_type, row.format_string.clone())),
-            )),
+            ObjectType::TableStyle(style) if !style.modern_overrides.is_empty() => {
+                if keep.contains(&handle.value()) {
+                    let dict = document
+                        .extension_dictionary_handle(*handle)
+                        .and_then(|d| match document.objects.get(&d) {
+                            Some(ObjectType::Dictionary(entries)) => Some(entries),
+                            _ => None,
+                        });
+                    let map_kept = dict
+                        .and_then(|d| d.get(CELL_STYLE_MAP_KEY))
+                        .is_some_and(|m| keep.contains(&m.value()));
+                    let xrec_kept = !with_row_types
+                        || dict
+                            .and_then(|d| d.get(ROUNDTRIP_RECORD_KEY))
+                            .is_some_and(|r| keep.contains(&r.value()));
+                    if map_kept && xrec_kept {
+                        return None;
+                    }
+                }
+                Some((
+                    *handle,
+                    style
+                        .modern_overrides
+                        .iter()
+                        .map(|(_, cell)| cell.clone())
+                        .collect::<Vec<_>>(),
+                    [
+                        &style.data_row_style,
+                        &style.title_row_style,
+                        &style.header_row_style,
+                    ]
+                    .map(|row| (row.data_type, row.unit_type, row.format_string.clone())),
+                ))
+            }
             _ => None,
         })
         .collect();

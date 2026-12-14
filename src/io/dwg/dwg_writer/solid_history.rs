@@ -32,12 +32,20 @@ const HISTORY_HANDLE_FROM: DxfVersion = DxfVersion::AC1021;
 /// handle, dropping the record (and the extension dictionary, when that
 /// leaves it empty).
 pub(super) fn fold(document: &mut Cow<'_, CadDocument>) {
+    fold_except(document, &std::collections::HashSet::new());
+}
+
+pub(super) fn fold_except(
+    document: &mut Cow<'_, CadDocument>,
+    keep: &std::collections::HashSet<u64>,
+) {
     if document.version < HISTORY_HANDLE_FROM {
         return;
     }
     let doc: &CadDocument = document.as_ref();
     let folds: Vec<Fold> = doc
         .entities()
+        .filter(|entity| !keep.contains(&entity.common().handle.value()))
         .filter_map(|entity| fold_of(doc, entity))
         .collect();
     if folds.is_empty() {

@@ -116,7 +116,9 @@ pub use semantic_property::{
     ProxyReferenceKind, RegisteredClassObject, SemanticProperty, SemanticPropertyValue,
 };
 pub use sort_entities_table::{SortEntitiesTable, SortEntsEntry};
-pub(crate) use stub_objects::{restore_visual_style_roundtrip, store_visual_style_roundtrip};
+pub(crate) use stub_objects::{
+    restore_visual_style_roundtrip, store_visual_style_roundtrip_except,
+};
 pub use stub_objects::{
     BookColor, DictionaryWithDefault, GeoData, GeoDataMeshFace, GeoDataMeshPoint, Material,
     MaterialColor, MaterialMap, MaterialProceduralValue, MaterialTexture, PlaceHolder,
@@ -125,9 +127,7 @@ pub use stub_objects::{
 };
 pub(crate) use table_style::{
     apply_cell_style_to_row, prepare_table_style_cell_maps, prepare_table_style_templates,
-    restore_table_style_roundtrip,
-    row_cell_style,
-    store_table_style_roundtrip,
+    restore_table_style_roundtrip, row_cell_style, store_table_style_roundtrip_except,
 };
 pub use table_style::{
     CellAlignment, NamedTableCellStyle, RowCellStyle, TableBorderPropertyFlags, TableBorderType,

@@ -552,3 +552,425 @@ fn vertex_edit_replaces_the_whole_compound() {
     };
     assert_eq!(p.vertices[0].position.x, 12.0);
 }
+
+#[test]
+fn unmodified_fixtures_write_report_invariant() {
+    let opts = DwgWriteOptions {
+        preserve_unchanged_records: true,
+    };
+    let mut failures = Vec::new();
+    for path in [
+        "associative/dimassoc-perpendicular.dwg",
+        "associative/r2010-v2-inline-group.dwg",
+        "dynamic-blocks/lookup.dwg",
+        "dynamic-blocks/point.dwg",
+        "dynamic-blocks/polar.dwg",
+        "dynamic-blocks/xy.dwg",
+        "issue177/annotative_2018.dwg",
+        "issue234/poly_self_intersection.dwg",
+        "viewport-status-flags/viewport-status-flags.dwg",
+        "legacy_escapes/ac1015_held_0.dwg",
+        "legacy_escapes/ac1018_held_0.dwg",
+        "../r2004_short_header_trailer.dwg",
+        "../anonymous-names.dwg",
+        "../mpolygon-fixture.dwg",
+        "../datatable/point_object_id.dwg",
+    ] {
+        let doc = read(std::fs::read(format!("tests/fixtures/{path}")).unwrap());
+        let (bytes, report) = DwgWriter::write_to_vec_with_report(&doc, &opts).unwrap();
+        let saved = read(bytes);
+        if report.encoded_count() != 0 || report.dropped_count() != 0 || doc.header.handle_seed != saved.header.handle_seed {
+            failures.push(format!(
+                "{path} (ver={:?}, seed={:#X}->{:#X}):\n{report}",
+                doc.version, doc.header.handle_seed, saved.header.handle_seed
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn unchanged_table_with_merged_cells_formatting_and_block_reactors_copies_verbatim() {
+    use crate::entities::table::{CellRange, CellStyle, CellValue};
+    use crate::tables::BlockRecord;
+    use crate::types::{Color, LineWeight};
+
+    let mut doc = CadDocument::with_version(DxfVersion::AC1032);
+    let mut table_block = BlockRecord::new("*T1");
+    table_block.flags.anonymous = true;
+    table_block.handle = doc.allocate_handle();
+    table_block.block_entity_handle = doc.allocate_handle();
+    table_block.block_end_handle = doc.allocate_handle();
+    let table_block_handle = table_block.handle;
+    doc.block_records.add(table_block).unwrap();
+
+    let mut table = Table::new(Vector3::new(10.0, 20.0, 0.0), 3, 3);
+    table.block_record_handle = Some(table_block_handle);
+    table.block_name = "*T1".into();
+    table.rows[0].cells[0] = TableCell::text("Title");
+    table.rows[1].cells[0] = TableCell::text("Item");
+    table.rows[1].cells[1] = TableCell::text("Qty");
+    table.rows[1].cells[2] = TableCell::text("Note");
+    table.rows[2].cells[0] = TableCell::text("Bolt");
+    let mut num_cell = TableCell::text("42.5");
+    num_cell.contents[0].value = CellValue::number(42.5);
+    table.rows[2].cells[1] = num_cell;
+    let mut nan_cell = TableCell::text("");
+    nan_cell.contents[0].value = CellValue::number(f64::NAN);
+    table.rows[2].cells[2] = nan_cell;
+
+    table.merge_cells(CellRange {
+        top_row: 0,
+        left_col: 0,
+        bottom_row: 0,
+        right_col: 2,
+    });
+    let mut style = CellStyle::default();
+    style.text_height = 3.5;
+    style.alignment = 5;
+    style.fill_enabled = true;
+    style.background_color = Color::from_index(253);
+    style.content_color = Color::from_index(1);
+    style.top_border.line_weight = LineWeight::W0_50;
+    style.top_border.color = Color::from_index(5);
+    style.top_border.invisible = false;
+    table.rows[0].cells[0].style = Some(style.clone());
+    table.base_style = Some(style);
+
+    let table_h = doc.add_entity(EntityType::Table(Box::new(table))).unwrap();
+
+    // Add LINEs inside the table's *T1 anonymous block with persistent reactors
+    // pointing back to the ACAD_TABLE (as AutoCAD creates them).
+    let mut block_line_handles = Vec::new();
+    for i in 0..4 {
+        let mut l = Line::from_points(
+            Vector3::new(0.0, i as f64 * 5.0, 0.0),
+            Vector3::new(30.0, i as f64 * 5.0, 0.0),
+        );
+        l.common.reactors.push(table_h);
+        block_line_handles.push(doc.add_entity_to_block(EntityType::Line(l), "*T1").unwrap());
+    }
+
+    let mut decoded = read(DwgWriter::write_to_vec(&doc).unwrap());
+    assert_captured(&decoded);
+    let EntityType::Table(decoded_table) = decoded.get_entity(table_h).unwrap() else {
+        panic!("expected table");
+    };
+    let expected_block_name = decoded
+        .block_records
+        .iter()
+        .find(|r| r.handle == table_block_handle)
+        .expect("table block record")
+        .name
+        .clone();
+    assert!(!expected_block_name.is_empty());
+    assert_eq!(decoded_table.block_name, expected_block_name);
+    assert_eq!(decoded_table.merged_ranges.len(), 1);
+
+    let opts = DwgWriteOptions {
+        preserve_unchanged_records: true,
+    };
+    let (bytes, report) = DwgWriter::write_to_vec_with_report(&decoded, &opts).unwrap();
+    assert_eq!(report.encoded_count(), 0, "table re-encoded:\n{report}");
+    assert_eq!(report.dropped_count(), 0, "records dropped:\n{report}");
+    let table_report = report.by_name("ACAD_TABLE").expect("ACAD_TABLE in report");
+    assert_eq!(table_report.verbatim, 1);
+    assert_eq!(table_report.encoded_total(), 0);
+
+    let saved = read(bytes);
+    assert_changes(&decoded, &saved, &[]);
+    for line_h in &block_line_handles {
+        let line_ent = saved.get_entity(*line_h).expect("block line kept");
+        assert!(
+            line_ent.common().reactors.contains(&table_h),
+            "persistent reactor on *T1 line {line_h:?} lost"
+        );
+    }
+
+    // Even after detaching the Arc via mutable access without editing (and with
+    // a NaN cell value), the table remains reflexively equal and copies verbatim.
+    let _ = decoded.get_entity_mut(table_h).unwrap();
+    let (_bytes2, report2) = DwgWriter::write_to_vec_with_report(&decoded, &opts).unwrap();
+    assert_eq!(report2.encoded_count(), 0, "detached-Arc NaN table re-encoded:\n{report2}");
+}
+
+#[test]
+fn unchanged_xrecords_every_value_type_and_visual_style_roundtrip_copy_verbatim() {
+    use crate::objects::{VisualStyle, XRecordEntry, XRecordValue};
+
+    let opts = DwgWriteOptions {
+        preserve_unchanged_records: true,
+    };
+
+    // Part 1: AC1032 XRecord containing every XRecordValue variant (including
+    // NaN doubles, NaN points, binary chunks, handles, Int64, bytes, bools).
+    let mut doc = CadDocument::with_version(DxfVersion::AC1032);
+    let target = line(&mut doc, 5.0);
+    let xr_h = doc.ensure_xrecord(doc.header.named_objects_dict_handle, "ALL_TYPES");
+    if let Some(ObjectType::XRecord(xr)) = doc.objects.get_mut(&xr_h) {
+        xr.add_string(1, "hello");
+        xr.add_string(300, "world");
+        xr.add_double(40, 3.14159);
+        xr.add_double(41, -0.0);
+        xr.add_double(42, f64::NAN);
+        xr.add_double(43, f64::INFINITY);
+        xr.add_int16(70, -42);
+        xr.add_int32(90, 123_456);
+        xr.add_entry(XRecordEntry::new(160, XRecordValue::Int64(9_000_000_000)));
+        xr.add_entry(XRecordEntry::new(280, XRecordValue::Byte(7)));
+        xr.add_bool(290, true);
+        xr.add_bool(291, false);
+        xr.add_handle(340, target);
+        xr.add_handle(390, target);
+        xr.add_point3d(10, 1.0, 2.0, 3.0);
+        xr.add_point3d(11, f64::NAN, -0.0, f64::NEG_INFINITY);
+        xr.add_entry(XRecordEntry::new(
+            310,
+            XRecordValue::Chunk(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02]),
+        ));
+    }
+
+    let decoded = read(DwgWriter::write_to_vec(&doc).unwrap());
+    assert_captured(&decoded);
+    let (bytes, report) = DwgWriter::write_to_vec_with_report(&decoded, &opts).unwrap();
+    assert_eq!(report.encoded_count(), 0, "all-types XRecord re-encoded:\n{report}");
+    assert_eq!(report.dropped_count(), 0);
+    assert_changes(&decoded, &read(bytes), &[]);
+
+    // Part 2: Pre-R2010 (AC1021 / AC1018) VisualStyle with ACAD_XREC_ROUNDTRIP
+    // XRecord in non-canonical AutoCAD ordering must not be rewritten when unchanged.
+    for version in [DxfVersion::AC1021, DxfVersion::AC1018] {
+        let mut legacy = CadDocument::with_version(version);
+        let vs_h = legacy.allocate_handle();
+        let mut vs = VisualStyle::new();
+        vs.handle = vs_h;
+        vs.owner = legacy.header.acad_visualstyle_dict_handle;
+        let mut props = vs.core_properties();
+        props.extend(vs.extended_properties());
+        assert!(props.len() >= 58);
+        vs.properties = props;
+        legacy.objects.insert(vs_h, ObjectType::VisualStyle(vs));
+        if let Some(ObjectType::Dictionary(vs_dict)) =
+            legacy.objects.get_mut(&legacy.header.acad_visualstyle_dict_handle)
+        {
+            vs_dict.add_entry("CustomVS", vs_h);
+        }
+
+        let mut raw_doc = read(DwgWriter::write_to_vec(&legacy).unwrap());
+        let xrec_h = raw_doc
+            .extension_dictionary_handle(vs_h)
+            .and_then(|d| match raw_doc.objects.get(&d) {
+                Some(ObjectType::Dictionary(dict)) => dict.get("ACAD_XREC_ROUNDTRIP"),
+                _ => None,
+            })
+            .expect("roundtrip XRecord exists in legacy source");
+        // Simulate AutoCAD's non-canonical RTVS ordering in the source XRecord.
+        if let Some(ObjectType::XRecord(xr)) = raw_doc.objects.get_mut(&xrec_h) {
+            xr.entries.insert(0, XRecordEntry::string(102, "RTVSCustomOrder"));
+            xr.entries.insert(1, XRecordEntry::int16(70, 1));
+        }
+        raw_doc.capture_record_snapshots();
+
+        let (_bytes, report) = DwgWriter::write_to_vec_with_report(&raw_doc, &opts).unwrap();
+        assert_eq!(
+            report.encoded_count(),
+            0,
+            "{version:?} unchanged VisualStyle XRecord re-encoded:\n{report}"
+        );
+        assert_eq!(report.dropped_count(), 0);
+        let xr_report = report.by_name("XRECORD").expect("XRECORD in report");
+        assert_eq!(xr_report.encoded_total(), 0);
+        assert!(xr_report.verbatim >= 1);
+    }
+}
+
+#[test]
+fn unchanged_save_adds_no_appid_and_no_new_handle() {
+    use crate::tables::DimStyle;
+    use crate::types::Transparency;
+
+    let opts = DwgWriteOptions {
+        preserve_unchanged_records: true,
+    };
+    for version in [DxfVersion::AC1032, DxfVersion::AC1018] {
+        let mut doc = CadDocument::with_version(version);
+        // Strip the 3 optional writer APPIDs (absent from most real AutoCAD DWGs)
+        // and replace Standard DIMSTYLE with ISO-25.
+        for name in [
+            "AcadAnnotative",
+            "AcCmTransparency",
+            crate::tables::layer::LAYER_DESCRIPTION_APP,
+        ] {
+            doc.app_ids.remove(name);
+        }
+        let mut iso = DimStyle::new("ISO-25");
+        iso.handle = doc.allocate_handle();
+        iso.dimtxsty_handle = doc.header.current_text_style_handle;
+        let iso_h = iso.handle;
+        doc.dim_styles.clear();
+        doc.dim_styles.add(iso).unwrap();
+        doc.header.current_dimstyle_handle = iso_h;
+        doc.header.current_dimstyle_name = "ISO-25".into();
+
+        // On R2004 (AC1018), strip the R2007+ MLEADERSTYLE dictionary from the
+        // synthetic source so the initial write doesn't synthesize ACAD_MLEADERVER.
+        if version < DxfVersion::AC1021 {
+            if let Some(ObjectType::Dictionary(root)) =
+                doc.objects.get_mut(&doc.header.named_objects_dict_handle)
+            {
+                if let Some(h) = root.remove("ACAD_MLEADERSTYLE") {
+                    if let Some(ObjectType::Dictionary(d)) = doc.objects.remove(&h) {
+                        for (_, child) in d.entries {
+                            doc.objects.remove(&child);
+                        }
+                    }
+                }
+            }
+        }
+        line(&mut doc, 1.0);
+        let orig_seed = doc.header.handle_seed + 7;
+        doc.header.handle_seed = orig_seed;
+
+        let mut decoded = read(DwgWriter::write_to_vec(&doc).unwrap());
+        assert_eq!(
+            decoded.app_ids.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+            vec!["ACAD"],
+            "{version:?}: DWG read must not inject default APPIDs"
+        );
+        assert_eq!(
+            decoded.header.handle_seed, orig_seed,
+            "{version:?}: DWG read must not bump HANDSEED"
+        );
+        let handles_before: BTreeSet<u64> = decoded.raw_records.keys().copied().collect();
+
+        let (bytes, report) = DwgWriter::write_to_vec_with_report(&decoded, &opts).unwrap();
+        assert_eq!(report.encoded_count(), 0, "{version:?} encoded:\n{report}");
+        assert_eq!(report.dropped_count(), 0, "{version:?} dropped:\n{report}");
+
+        let saved = read(bytes);
+        let handles_after: BTreeSet<u64> = saved.raw_records.keys().copied().collect();
+        assert_eq!(handles_after, handles_before, "{version:?}: new handles allocated");
+        assert_eq!(saved.header.handle_seed, orig_seed, "{version:?}: HANDSEED moved");
+        assert_eq!(
+            saved.app_ids.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+            vec!["ACAD"]
+        );
+
+        // Editing a layer to require AcCmTransparency registers ONLY that APPID.
+        decoded.layers.get_mut("0").unwrap().transparency = Transparency::T_50;
+        let (edited_bytes, _) = DwgWriter::write_to_vec_with_report(&decoded, &opts).unwrap();
+        let edited = read(edited_bytes);
+        assert!(edited.app_ids.get("AcCmTransparency").is_some());
+        assert!(edited.app_ids.get("AcadAnnotative").is_none());
+        assert!(edited
+            .app_ids
+            .get(crate::tables::layer::LAYER_DESCRIPTION_APP)
+            .is_none());
+        assert_eq!(edited.layers.get("0").unwrap().transparency, Transparency::T_50);
+    }
+}
+
+#[test]
+fn unchanged_frozen_layer_viewport_keeps_exact_layer_handles_and_seed() {
+    use crate::entities::Viewport;
+    use crate::tables::{DimStyle, Layer, TextStyle};
+
+    let opts = DwgWriteOptions {
+        preserve_unchanged_records: true,
+    };
+    for version in [DxfVersion::AC1032, DxfVersion::AC1018] {
+        let mut doc = CadDocument::with_version(version);
+        // Remove 5 pre-seeded defaults (3 APPIDs + Standard DIMSTYLE + Standard STYLE)
+        // so any regression in default-clearing allocates 5 handles and shifts HANDSEED by 5.
+        for name in [
+            "AcadAnnotative",
+            "AcCmTransparency",
+            crate::tables::layer::LAYER_DESCRIPTION_APP,
+        ] {
+            doc.app_ids.remove(name);
+        }
+        let mut romans = TextStyle::new("ROMANS");
+        romans.handle = doc.allocate_handle();
+        let romans_h = romans.handle;
+        doc.text_styles.clear();
+        doc.text_styles.add(romans).unwrap();
+        doc.header.current_text_style_handle = romans_h;
+        doc.header.current_text_style_name = "ROMANS".into();
+
+        let mut iso = DimStyle::new("ISO-25");
+        iso.handle = doc.allocate_handle();
+        iso.dimtxsty_handle = romans_h;
+        let iso_h = iso.handle;
+        doc.dim_styles.clear();
+        doc.dim_styles.add(iso).unwrap();
+        doc.header.current_dimstyle_handle = iso_h;
+        doc.header.current_dimstyle_name = "ISO-25".into();
+
+        let mut frozen1 = Layer::new("FROZEN_A");
+        frozen1.handle = doc.allocate_handle();
+        let frozen1_h = frozen1.handle;
+        doc.layers.add(frozen1).unwrap();
+
+        let mut frozen2 = Layer::new("FROZEN_B");
+        frozen2.handle = doc.allocate_handle();
+        let frozen2_h = frozen2.handle;
+        doc.layers.add(frozen2).unwrap();
+
+        let mut visible = Layer::new("VISIBLE_C");
+        visible.handle = doc.allocate_handle();
+        doc.layers.add(visible).unwrap();
+
+        let mut vp = Viewport::new();
+        vp.id = 2;
+        vp.center = Vector3::new(50.0, 50.0, 0.0);
+        vp.width = 80.0;
+        vp.height = 60.0;
+        vp.view_height = 40.0;
+        vp.frozen_layers = vec![frozen1_h, frozen2_h];
+        let vp_h = doc
+            .add_entity_to_block(EntityType::Viewport(Box::new(vp)), "*Paper_Space")
+            .unwrap();
+
+        if version < DxfVersion::AC1021 {
+            if let Some(ObjectType::Dictionary(root)) =
+                doc.objects.get_mut(&doc.header.named_objects_dict_handle)
+            {
+                if let Some(h) = root.remove("ACAD_MLEADERSTYLE") {
+                    if let Some(ObjectType::Dictionary(d)) = doc.objects.remove(&h) {
+                        for (_, child) in d.entries {
+                            doc.objects.remove(&child);
+                        }
+                    }
+                }
+            }
+        }
+        let orig_seed = doc.header.handle_seed + 10;
+        doc.header.handle_seed = orig_seed;
+
+        let decoded = read(DwgWriter::write_to_vec(&doc).unwrap());
+        assert_captured(&decoded);
+        assert_eq!(
+            decoded.header.handle_seed, orig_seed,
+            "{version:?}: HANDSEED shifted during read (delta = {})",
+            decoded.header.handle_seed as i64 - orig_seed as i64
+        );
+
+        let (bytes, report) = DwgWriter::write_to_vec_with_report(&decoded, &opts).unwrap();
+        assert_eq!(report.encoded_count(), 0, "{version:?} encoded:\n{report}");
+        assert_eq!(report.dropped_count(), 0, "{version:?} dropped:\n{report}");
+        let vp_report = report.by_name("VIEWPORT").expect("VIEWPORT in report");
+        assert_eq!(vp_report.verbatim, 1);
+        assert_eq!(vp_report.encoded_total(), 0);
+
+        let saved = read(bytes);
+        assert_changes(&decoded, &saved, &[]);
+        assert_eq!(saved.header.handle_seed, orig_seed, "{version:?}: HANDSEED shifted on save");
+
+        let EntityType::Viewport(saved_vp) = saved.get_entity(vp_h).expect("viewport") else {
+            panic!("expected viewport");
+        };
+        assert_eq!(saved_vp.frozen_layers, vec![frozen1_h, frozen2_h]);
+        assert_eq!(saved.layers.get("FROZEN_A").unwrap().handle, frozen1_h);
+        assert_eq!(saved.layers.get("FROZEN_B").unwrap().handle, frozen2_h);
+    }
+}

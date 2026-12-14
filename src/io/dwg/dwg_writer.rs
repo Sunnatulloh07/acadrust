@@ -95,33 +95,57 @@ impl DwgWriter {
         document: &CadDocument,
         options: &DwgWriteOptions,
     ) -> Result<Vec<u8>> {
+        let (bytes, _) = Self::write_to_vec_with_report(document, options)?;
+        Ok(bytes)
+    }
+
+    /// Write a DWG file to a byte vector with the given options and return a
+    /// [`DwgWriteReport`] describing which records were copied verbatim,
+    /// encoded, or dropped.
+    pub fn write_to_vec_with_report(
+        document: &CadDocument,
+        options: &DwgWriteOptions,
+    ) -> Result<(Vec<u8>, DwgWriteReport)> {
         let mut buffer = Cursor::new(Vec::new());
-        Self::write_to_writer_with_options(&mut buffer, document, options)?;
-        Ok(buffer.into_inner())
+        let report = Self::write_to_writer_with_report(&mut buffer, document, options)?;
+        Ok((buffer.into_inner(), report))
     }
 
     /// Write a DWG file to any `Write + Seek` output with the given options.
     pub fn write_to_writer_with_options<W: Write + Seek>(
-        mut output: W,
+        output: W,
         document: &CadDocument,
         options: &DwgWriteOptions,
     ) -> Result<()> {
+        Self::write_to_writer_with_report(output, document, options).map(|_| ())
+    }
+
+    /// Write a DWG file to any `Write + Seek` output with the given options and
+    /// return a [`DwgWriteReport`] summarizing per-type record handling.
+    ///
+    /// For R12 (`AC1009`), the R12 writer does not use the R13+ object stream
+    /// or raw-record preservation, so an empty report is returned.
+    pub fn write_to_writer_with_report<W: Write + Seek>(
+        mut output: W,
+        document: &CadDocument,
+        options: &DwgWriteOptions,
+    ) -> Result<DwgWriteReport> {
         validate_unknown_records(document)?;
         if document.version == DxfVersion::AC1009 {
             let bytes = crate::io::dwg::r12::write_document(document)?;
             output.write_all(&bytes)?;
-            return Ok(());
+            return Ok(DwgWriteReport::default());
         }
         let mut prepared = crate::io::loft_parameters::prepared(document);
         prepare_surface_classes(&mut prepared);
         prepare_map_image_class(&mut prepared);
         prepare_unique_seqends(&mut prepared);
         prepare_database_references(&mut prepared);
-        prepare_xdata_apps(&mut prepared);
         prepare_table_keys(&mut prepared);
-        prepare_active_viewport_elevation(&mut prepared);
-        prepare_roundtrip_records(&mut prepared);
-        solid_history::fold(&mut prepared);
+        let keep = preserved_handles(&prepared, options.preserve_unchanged_records);
+        prepare_active_viewport_elevation_except(&mut prepared, &keep);
+        prepare_roundtrip_records_except(&mut prepared, &keep);
+        solid_history::fold_except(&mut prepared, &keep);
         prepare_plot_style_name_dictionary(&mut prepared);
         // R2010+ style records own their starting table; older ones keep it
         // in the extension dictionary.
@@ -129,6 +153,7 @@ impl DwgWriter {
         crate::objects::prepare_table_style_templates(&mut prepared, in_dictionary);
         prepare_book_colors(&mut prepared)?;
         prepare_multiline_attributes(&mut prepared, options.preserve_unchanged_records);
+        prepare_xdata_apps_for_dwg(&mut prepared, &keep);
         let document = prepared.as_ref();
         let perf = std::env::var_os("PERF").is_some();
         let started = web_time::Instant::now();
@@ -166,9 +191,9 @@ impl DwgWriter {
             // entries at its end, so the numbers it carries stay valid.
             add_missing_classes(&mut owned);
             if owned.version < DxfVersion::AC1027 {
-                prepare_legacy_document(&mut owned);
-                crate::objects::store_table_style_roundtrip(&mut owned);
-                crate::objects::store_visual_style_roundtrip(&mut owned);
+                prepare_legacy_document_except(&mut owned, &keep);
+                crate::objects::store_table_style_roundtrip_except(&mut owned, &keep);
+                crate::objects::store_visual_style_roundtrip_except(&mut owned, &keep);
             }
             &owned
         } else {
@@ -219,7 +244,7 @@ impl DwgWriter {
         prepare_map_image_class(&mut prepared);
         prepare_unique_seqends(&mut prepared);
         prepare_database_references(&mut prepared);
-        prepare_xdata_apps(&mut prepared);
+        prepare_xdata_apps_for_dwg(&mut prepared, &std::collections::HashSet::new());
         prepare_table_keys(&mut prepared);
         prepare_active_viewport_elevation(&mut prepared);
         prepare_roundtrip_records(&mut prepared);
@@ -231,7 +256,7 @@ impl DwgWriter {
         crate::objects::prepare_table_style_templates(&mut prepared, in_dictionary);
         prepare_book_colors(&mut prepared)?;
         prepare_multiline_attributes(&mut prepared, false);
-        write_ac21_impl(&mut output, prepared.as_ref(), document.version, true, false)
+        write_ac21_impl(&mut output, prepared.as_ref(), document.version, true, false).map(|_| ())
     }
 
     /// Write a DWG file to a byte vector (useful for testing).
@@ -296,6 +321,154 @@ impl DwgWriter {
     }
 }
 
+/// Reason a DWG record was encoded by the writer instead of copied verbatim
+/// from captured source bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DwgEncodeReason {
+    /// Captured source bytes were read from a different DWG version than the
+    /// save target.
+    Version,
+    /// The record's decoded value or side-car metadata (EED, XDATA,
+    /// extension dictionary, reactors, or pre-R2004 links) differed from its
+    /// read-time snapshot.
+    SnapshotChanged,
+    /// The record references another record that has since been removed from
+    /// the document.
+    ReferencesDeleted,
+    /// The record belongs to a compound entity (parent or folded child such as
+    /// a VERTEX, ATTRIB, or SEQEND) whose group had to be encoded together.
+    Compound,
+    /// No captured source bytes were available for the record (for example a
+    /// newly created record or a document read without
+    /// [`DwgReadOptions::capture_raw_records`](crate::DwgReadOptions::capture_raw_records)).
+    NoRaw,
+    /// Captured source bytes were present, but
+    /// [`DwgWriteOptions::preserve_unchanged_records`] was `false`.
+    PreserveDisabled,
+}
+
+/// Per-type summary of what a DWG save did for one DWG type code / class name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DwgWriteTypeReport {
+    /// DWG object or entity type code (`< 500` for fixed types, `>= 500` for
+    /// class-registered types).
+    pub type_code: i16,
+    /// Fixed DWG type name (e.g. `"LINE"`, `"VIEWPORT"`, `"DICTIONARY"`) or
+    /// class DXF name (e.g. `"ACDBASSOCNETWORK"`).
+    pub name: String,
+    /// Number of records of this type copied verbatim from captured bytes.
+    pub verbatim: usize,
+    /// Number of records of this type encoded by the writer, grouped by why
+    /// verbatim copying was not used.
+    pub encoded: std::collections::BTreeMap<DwgEncodeReason, usize>,
+    /// Number of captured source records of this type omitted from the output
+    /// (for example deleted records or unwritten cache objects).
+    pub dropped: usize,
+}
+
+impl DwgWriteTypeReport {
+    /// Total number of records of this type encoded by the writer.
+    pub fn encoded_total(&self) -> usize {
+        self.encoded.values().sum()
+    }
+
+    /// Number of records of this type encoded even though captured source
+    /// bytes existed for them (every reason other than [`DwgEncodeReason::NoRaw`]).
+    pub fn encoded_with_captured_bytes(&self) -> usize {
+        self.encoded
+            .iter()
+            .filter(|(reason, _)| **reason != DwgEncodeReason::NoRaw)
+            .map(|(_, count)| *count)
+            .sum()
+    }
+
+    /// Number of records of this type encoded for the given `reason`.
+    pub fn encoded_for(&self, reason: DwgEncodeReason) -> usize {
+        self.encoded.get(&reason).copied().unwrap_or(0)
+    }
+}
+
+/// Summary of what a DWG save did, returned by
+/// [`DwgWriter::write_to_vec_with_report`] and
+/// [`DwgWriter::write_to_writer_with_report`].
+///
+/// Entries are grouped by `(type_code, name)` and sorted by type code.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DwgWriteReport {
+    /// Per-type breakdown of copied, encoded, and dropped records.
+    pub types: Vec<DwgWriteTypeReport>,
+}
+
+impl DwgWriteReport {
+    /// Total records copied verbatim across all types.
+    pub fn verbatim_count(&self) -> usize {
+        self.types.iter().map(|t| t.verbatim).sum()
+    }
+
+    /// Total records encoded across all types.
+    pub fn encoded_count(&self) -> usize {
+        self.types.iter().map(DwgWriteTypeReport::encoded_total).sum()
+    }
+
+    /// Total records encoded even though captured source bytes existed.
+    pub fn encoded_with_captured_bytes_count(&self) -> usize {
+        self.types
+            .iter()
+            .map(DwgWriteTypeReport::encoded_with_captured_bytes)
+            .sum()
+    }
+
+    /// Total captured source records omitted from the output.
+    pub fn dropped_count(&self) -> usize {
+        self.types.iter().map(|t| t.dropped).sum()
+    }
+
+    /// Look up the entry for a specific DWG type code.
+    pub fn by_type(&self, type_code: i16) -> Option<&DwgWriteTypeReport> {
+        self.types.iter().find(|t| t.type_code == type_code)
+    }
+
+    /// Look up the entry for a fixed type name or class DXF name
+    /// (case-insensitive).
+    pub fn by_name(&self, name: &str) -> Option<&DwgWriteTypeReport> {
+        self.types
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(name))
+    }
+}
+
+impl std::fmt::Display for DwgWriteReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(
+            f,
+            "DWG write report: verbatim={} encoded={} (with-raw={}) dropped={}",
+            self.verbatim_count(),
+            self.encoded_count(),
+            self.encoded_with_captured_bytes_count(),
+            self.dropped_count(),
+        )?;
+        for entry in &self.types {
+            write!(
+                f,
+                "  [{:>4}] {:<32} verbatim={} dropped={}",
+                entry.type_code, entry.name, entry.verbatim, entry.dropped
+            )?;
+            if !entry.encoded.is_empty() {
+                write!(f, " encoded={{")?;
+                for (i, (reason, count)) in entry.encoded.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{reason:?}:{count}")?;
+                }
+                write!(f, "}}")?;
+            }
+            writeln!(f)?;
+        }
+        Ok(())
+    }
+}
+
 /// A record a DWG save writes as it is although other readers may refuse the
 /// file over it. Listed by [`DwgWriter::write_diagnostics`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -340,16 +513,28 @@ pub(crate) fn unnamed_shape_styles(document: &CadDocument) -> std::collections::
 }
 
 pub(crate) fn prepare_active_viewport_elevation(document: &mut std::borrow::Cow<'_, CadDocument>) {
+    prepare_active_viewport_elevation_except(document, &std::collections::HashSet::new());
+}
+
+fn prepare_active_viewport_elevation_except(
+    document: &mut std::borrow::Cow<'_, CadDocument>,
+    keep: &std::collections::HashSet<u64>,
+) {
     let elevation = document.header.elevation;
     let needs_elevation = elevation != 0.0
         && document.vports.iter().any(|viewport| {
-            viewport.name.eq_ignore_ascii_case("*ACTIVE") && viewport.ucs_elevation == 0.0
+            !keep.contains(&viewport.handle.value())
+                && viewport.name.eq_ignore_ascii_case("*ACTIVE")
+                && viewport.ucs_elevation == 0.0
         });
     if needs_elevation {
         // CAD hosts activate the VPORT's UCS elevation when loading the file,
         // so a default zero viewport would mask the nonzero header setting.
         for viewport in document.to_mut().vports.iter_mut() {
-            if viewport.name.eq_ignore_ascii_case("*ACTIVE") && viewport.ucs_elevation == 0.0 {
+            if !keep.contains(&viewport.handle.value())
+                && viewport.name.eq_ignore_ascii_case("*ACTIVE")
+                && viewport.ucs_elevation == 0.0
+            {
                 viewport.ucs_elevation = elevation;
             }
         }
@@ -1136,6 +1321,16 @@ fn prepare_plot_style_name_dictionary(document: &mut std::borrow::Cow<'_, CadDoc
         .insert(handle, ObjectType::DictionaryWithDefault(promoted));
 }
 
+fn preserved_handles(document: &CadDocument, preserve: bool) -> std::collections::HashSet<u64> {
+    if preserve && !document.record_snapshots.is_empty() {
+        document.unchanged_raw_records(document.version)
+    } else if std::env::var_os("ACADRUST_RAW_ALL").is_some() {
+        document.raw_records.keys().copied().collect()
+    } else {
+        std::collections::HashSet::new()
+    }
+}
+
 /// XDATA names an application; AutoCAD writes its APPID record itself. A
 /// document built in memory may name one with no record, and the writer
 /// would drop that XDATA, so the record goes into the copy written.
@@ -1143,6 +1338,134 @@ pub(crate) fn prepare_xdata_apps(document: &mut std::borrow::Cow<'_, CadDocument
     let missing = document.unregistered_xdata_apps();
     if !missing.is_empty() {
         document.to_mut().register_apps(missing);
+    }
+}
+
+/// Register only the missing APPID records actually needed by records that will
+/// be encoded by the DWG writer (not copied verbatim via `keep`).
+fn prepare_xdata_apps_for_dwg(
+    document: &mut std::borrow::Cow<'_, CadDocument>,
+    keep: &std::collections::HashSet<u64>,
+) {
+    use crate::entities::EntityType;
+    use crate::objects::ObjectType;
+    use std::collections::BTreeMap;
+
+    let doc = document.as_ref();
+    let mut needed: BTreeMap<String, String> = BTreeMap::new();
+    let need_name = |needed: &mut BTreeMap<String, String>, name: &str| {
+        if !name.is_empty() && !doc.app_ids.contains(name) {
+            needed
+                .entry(name.to_uppercase())
+                .or_insert_with(|| name.to_string());
+        }
+    };
+    let note_xdata = |needed: &mut BTreeMap<String, String>, xdata: &crate::xdata::ExtendedData| {
+        for record in xdata.records() {
+            need_name(needed, &record.application_name);
+        }
+    };
+
+    for entity in doc.entities() {
+        if keep.contains(&entity.common().handle.value()) {
+            continue;
+        }
+        note_xdata(&mut needed, &entity.common().extended_data);
+        match entity {
+            EntityType::Insert(insert) => {
+                for att in &insert.attributes {
+                    note_xdata(&mut needed, &att.common.extended_data);
+                }
+            }
+            EntityType::PolyfaceMesh(mesh) => {
+                for v in &mesh.vertices {
+                    note_xdata(&mut needed, &v.common.extended_data);
+                }
+                for f in &mesh.faces {
+                    note_xdata(&mut needed, &f.common.extended_data);
+                }
+            }
+            EntityType::PolygonMesh(mesh) => {
+                for v in &mesh.vertices {
+                    note_xdata(&mut needed, &v.common.extended_data);
+                }
+            }
+            EntityType::Viewport(_) if doc.version < DxfVersion::AC1015 => {
+                need_name(&mut needed, "ACAD");
+            }
+            _ => {}
+        }
+    }
+
+    for (handle, xdata) in crate::document::in_key_order(&doc.object_xdata) {
+        if keep.contains(&handle.value()) {
+            continue;
+        }
+        if let Some(obj) = doc.objects.get(handle) {
+            if doc.is_unwritten_object(obj) {
+                continue;
+            }
+        }
+        note_xdata(&mut needed, xdata);
+    }
+
+    for (handle, object) in objects_in_handle_order(doc) {
+        if keep.contains(&handle.value()) || doc.is_unwritten_object(object) {
+            continue;
+        }
+        match object {
+            ObjectType::Field(field) => note_xdata(&mut needed, &field.xdata),
+            ObjectType::UnderlayDefinition(def) if def.unloaded => need_name(&mut needed, "ACAD"),
+            _ => {}
+        }
+    }
+
+    for layer in doc.layers.iter() {
+        if keep.contains(&layer.handle.value()) {
+            continue;
+        }
+        if !layer.transparency.is_opaque() {
+            need_name(&mut needed, "AcCmTransparency");
+        }
+        if !layer.description.is_empty() {
+            need_name(&mut needed, crate::tables::layer::LAYER_DESCRIPTION_APP);
+        }
+    }
+
+    for style in doc.text_styles.iter() {
+        if keep.contains(&style.handle.value()) {
+            continue;
+        }
+        if style.annotative {
+            need_name(&mut needed, "AcadAnnotative");
+        }
+        if !style.true_type_font.trim().is_empty() {
+            need_name(&mut needed, "ACAD");
+        }
+    }
+
+    for ds in doc.dim_styles.iter() {
+        if keep.contains(&ds.handle.value()) {
+            continue;
+        }
+        if ds.annotative {
+            need_name(&mut needed, "AcadAnnotative");
+        }
+    }
+
+    if doc.version < DxfVersion::AC1021 {
+        for br in doc.block_records.iter() {
+            if keep.contains(&br.handle.value()) {
+                continue;
+            }
+            if br.units != 0 {
+                need_name(&mut needed, "ACAD");
+            }
+        }
+    }
+
+    if !needed.is_empty() {
+        document.to_mut().register_apps(needed.into_values().collect());
     }
 }
 
@@ -1166,6 +1489,13 @@ pub(crate) fn prepare_table_keys(document: &mut std::borrow::Cow<'_, CadDocument
 }
 
 fn prepare_roundtrip_records(document: &mut std::borrow::Cow<'_, CadDocument>) {
+    prepare_roundtrip_records_except(document, &std::collections::HashSet::new());
+}
+
+fn prepare_roundtrip_records_except(
+    document: &mut std::borrow::Cow<'_, CadDocument>,
+    keep: &std::collections::HashSet<u64>,
+) {
     use crate::objects::{ObjectType, XRecordValue};
     if document.version < DxfVersion::AC1024 {
         return;
@@ -1174,6 +1504,9 @@ fn prepare_roundtrip_records(document: &mut std::borrow::Cow<'_, CadDocument>) {
     let mut drops: Vec<(Handle, Handle, String, bool)> = Vec::new();
     #[expect(clippy::iter_over_hash_type, reason = "the records to drop are sorted below")]
     for (handle, object) in &document.objects {
+        if keep.contains(&handle.value()) {
+            continue;
+        }
         let roundtrip_owner = match object {
             // Only a record the style's values were restored from stands in
             // for them; one beside values the style holds itself is kept.
@@ -1485,7 +1818,10 @@ mod solid_history;
 ///
 /// R14 and older expect a VxTable record per viewport. Style dictionaries are
 /// removed before the version that introduced their objects.
-fn prepare_legacy_document(document: &mut CadDocument) {
+fn prepare_legacy_document_except(
+    document: &mut CadDocument,
+    keep: &std::collections::HashSet<u64>,
+) {
     if document.version <= DxfVersion::AC1014 {
         let missing: Vec<_> = document
             .entities()
@@ -1561,19 +1897,25 @@ fn prepare_legacy_document(document: &mut CadDocument) {
     // R2004 style without it as an invalid dictionary entry, and AUDIT then
     // clears CMLEADERSTYLE.
     if document.version < DxfVersion::AC1024 {
-        add_mleader_version_xdata(document);
+        add_mleader_version_xdata(document, keep);
     }
 }
 
 /// Application name of the MLEADERSTYLE record version xdata.
 const MLEADER_VERSION_APP: &str = "ACAD_MLEADERVER";
 
-fn add_mleader_version_xdata(document: &mut CadDocument) {
+fn add_mleader_version_xdata(
+    document: &mut CadDocument,
+    keep: &std::collections::HashSet<u64>,
+) {
     use crate::xdata::{ExtendedDataRecord, XDataValue};
     let styles: Vec<Handle> = document
         .objects
         .iter()
-        .filter(|(_, object)| matches!(object, crate::objects::ObjectType::MultiLeaderStyle(_)))
+        .filter(|(handle, object)| {
+            !keep.contains(&handle.value())
+                && matches!(object, crate::objects::ObjectType::MultiLeaderStyle(_))
+        })
         .map(|(handle, _)| *handle)
         .filter(|handle| {
             document
@@ -1869,6 +2211,7 @@ fn prepare_header(
             h.current_text_style_handle = document
                 .text_styles
                 .get("Standard")
+                .or_else(|| document.text_styles.iter().next())
                 .map(|s| s.handle)
                 .unwrap_or(Handle::NULL);
         }
@@ -1883,6 +2226,7 @@ fn prepare_header(
             h.current_dimstyle_handle = document
                 .dim_styles
                 .get("Standard")
+                .or_else(|| document.dim_styles.iter().next())
                 .map(|ds| ds.handle)
                 .unwrap_or(Handle::NULL);
         }
@@ -2113,7 +2457,7 @@ fn write_ac15<W: Write + Seek>(
     document: &CadDocument,
     version: DxfVersion,
     preserve_unchanged_records: bool,
-) -> Result<()> {
+) -> Result<DwgWriteReport> {
     let mut fhw = DwgFileHeaderWriterAC15::new(version);
     // New documents do not carry source maintenance metadata. AC15 files use
     // the established R2000-era default rather than zero, which strict
@@ -2138,7 +2482,8 @@ fn write_ac15<W: Write + Seek>(
         _sab_entries,
         class_instance_counts,
         class_counts_complete,
-    ) = obj_writer.write_with_class_metadata();
+        report,
+    ) = obj_writer.write_with_report();
     if std::env::var_os("PERF").is_some() {
         diagnostic!(
             "[perf] dwg-write objects={:.1}ms bytes={} handles={} format=ac15",
@@ -2203,7 +2548,7 @@ fn write_ac15<W: Write + Seek>(
     // ── Write final file ──
     fhw.write_file(output)?;
 
-    Ok(())
+    Ok(report)
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -2215,7 +2560,7 @@ fn write_ac18<W: Write + Seek>(
     document: &CadDocument,
     version: DxfVersion,
     preserve_unchanged_records: bool,
-) -> Result<()> {
+) -> Result<DwgWriteReport> {
     // The maintenance-release version must match the value the AuxHeader
     // writes AND the file-header metadata byte, because readers gate the
     // R2010+ per-section "extra RL" (which locates the header/classes string
@@ -2247,7 +2592,8 @@ fn write_ac18<W: Write + Seek>(
         sab_entries,
         class_instance_counts,
         class_counts_complete,
-    ) = obj_writer.write_with_class_metadata();
+        report,
+    ) = obj_writer.write_with_report();
     if std::env::var_os("PERF").is_some() {
         diagnostic!(
             "[perf] dwg-write objects={:.1}ms bytes={} handles={} format=ac18",
@@ -2412,7 +2758,7 @@ fn write_ac18<W: Write + Seek>(
     // ── Write file header, section map, and page map ──
     fhw.write_file(output)?;
 
-    Ok(())
+    Ok(report)
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -2424,7 +2770,7 @@ fn write_ac21<W: Write + Seek>(
     document: &CadDocument,
     version: DxfVersion,
     preserve_unchanged_records: bool,
-) -> Result<()> {
+) -> Result<DwgWriteReport> {
     write_ac21_impl(output, document, version, false, preserve_unchanged_records)
 }
 
@@ -2434,7 +2780,7 @@ fn write_ac21_impl<W: Write + Seek>(
     version: DxfVersion,
     skip_lz77: bool,
     preserve_unchanged_records: bool,
-) -> Result<()> {
+) -> Result<DwgWriteReport> {
     // AC21 writer reserves 0x480 bytes at file start (0x80 metadata + 0x400 file header)
     let mut fhw = DwgFileHeaderWriterAC21::new(version, output)?;
     fhw.skip_lz77 = skip_lz77;
@@ -2450,7 +2796,8 @@ fn write_ac21_impl<W: Write + Seek>(
         sab_entries,
         class_instance_counts,
         class_counts_complete,
-    ) = obj_writer.write_with_class_metadata();
+        report,
+    ) = obj_writer.write_with_report();
     if std::env::var_os("PERF").is_some() {
         diagnostic!(
             "[perf] dwg-write objects={:.1}ms bytes={} handles={} format=ac21",
@@ -2545,7 +2892,7 @@ fn write_ac21_impl<W: Write + Seek>(
     // ── Finalize: section map, page map, file header, metadata ──
     fhw.write_file(output)?;
 
-    Ok(())
+    Ok(report)
 }
 
 // ════════════════════════════════════════════════════════════════════════════
