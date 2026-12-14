@@ -128,6 +128,7 @@ impl DwgWriter {
         let in_dictionary = prepared.version < DxfVersion::AC1024;
         crate::objects::prepare_table_style_templates(&mut prepared, in_dictionary);
         prepare_book_colors(&mut prepared)?;
+        prepare_multiline_attributes(&mut prepared, options.preserve_unchanged_records);
         let document = prepared.as_ref();
         let perf = std::env::var_os("PERF").is_some();
         let started = web_time::Instant::now();
@@ -229,6 +230,7 @@ impl DwgWriter {
         let in_dictionary = prepared.version < DxfVersion::AC1024;
         crate::objects::prepare_table_style_templates(&mut prepared, in_dictionary);
         prepare_book_colors(&mut prepared)?;
+        prepare_multiline_attributes(&mut prepared, false);
         write_ac21_impl(&mut output, prepared.as_ref(), document.version, true, false)
     }
 
@@ -545,6 +547,27 @@ fn validate_unknown_records(document: &CadDocument) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn prepare_multiline_attributes(document: &mut std::borrow::Cow<'_, CadDocument>, preserve: bool) {
+    use crate::io::dxf::multiline_attributes;
+    // Before AC1032 the attribute itself has only a single TEXT slot.
+    // AutoCAD stores the embedded object in the first line's ACAD_MLATT XRECORD.
+    if !(DxfVersion::AC1015..DxfVersion::AC1032).contains(&document.version)
+        || !multiline_attributes::has_multiline_attributes(document)
+    {
+        return;
+    }
+    let keep = if preserve && !document.record_snapshots.is_empty() {
+        document.unchanged_raw_records(document.version)
+    } else if std::env::var_os("ACADRUST_RAW_ALL").is_some() {
+        document.raw_records.keys().copied().collect()
+    } else {
+        Default::default()
+    };
+    if multiline_attributes::has_unpreserved_multiline_attributes(document, &keep) {
+        multiline_attributes::split_except(document.to_mut(), &keep);
+    }
 }
 
 fn prepare_book_colors(document: &mut std::borrow::Cow<'_, CadDocument>) -> Result<()> {

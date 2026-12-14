@@ -19,6 +19,20 @@ use super::DwgObjectWriter;
 /// Largest block AutoCAD writes in a version 1 (SAT) ACIS body.
 const SAT_BLOCK_SIZE: usize = 4096;
 
+// The R2018 TEXT slot is independent of the full embedded MTEXT value.
+fn attribute_text<'a>(
+    value: &'a str,
+    single_line: Option<&'a str>,
+    native_multiline: bool,
+    kind: MTextFlag,
+) -> (&'a str, u8) {
+    if !native_multiline {
+        return (value, 1);
+    }
+    let plain = single_line.unwrap_or_else(|| value.split("\\P").next().unwrap_or_default());
+    (plain, kind.to_value() as u8)
+}
+
 pub(super) struct ArchitectureRecordBody {
     pub(super) type_code: i16,
     pub(super) has_ds_data: bool,
@@ -1406,6 +1420,13 @@ impl<'a> DwgObjectWriter<'a> {
             &att.common.face_visual_style_handle,
             &att.common.edge_visual_style_handle,
         );
+        let (plain, att_type) = attribute_text(
+            &att.value,
+            att.single_line_value.as_deref(),
+            self.version.r2018_plus(self.dxf_version)
+                && (att.embedded_mtext.is_some() || att.is_multiline || att.mtext_flag != MTextFlag::SingleLine),
+            MTextFlag::MultiLine,
+        );
         self.write_text_entity_data(
             att.insertion_point,
             att.alignment_point,
@@ -1415,7 +1436,7 @@ impl<'a> DwgObjectWriter<'a> {
             att.rotation,
             att.height,
             att.width_factor,
-            &att.value,
+            plain,
             att.text_generation_flags,
             att.horizontal_alignment as i16,
             att.vertical_alignment as i16,
@@ -1438,11 +1459,6 @@ impl<'a> DwgObjectWriter<'a> {
 
         // R2018+: AttributeType byte
         if self.version.r2018_plus(self.dxf_version) {
-            let att_type = if att.embedded_mtext.is_some() || att.is_multiline {
-                att.mtext_flag.to_value().max(2) as u8
-            } else {
-                1
-            };
             self.writer.write_byte(att_type);
             if att_type > 1 {
                 self.write_embedded_attribute_mtext(
@@ -4895,6 +4911,13 @@ impl<'a> DwgObjectWriter<'a> {
 
     fn write_attribute_definition(&mut self, e: &AttributeDefinition) {
         self.entity_preamble(common::OBJ_ATTDEF, &e.common);
+        let (plain, att_type) = attribute_text(
+            &e.default_value,
+            e.single_line_value.as_deref(),
+            self.version.r2018_plus(self.dxf_version)
+                && (e.embedded_mtext.is_some() || e.is_multiline || e.mtext_flag != MTextFlag::SingleLine),
+            MTextFlag::ConstantMultiLine,
+        );
 
         // writeTextEntity portion
         self.write_text_entity_data(
@@ -4906,7 +4929,7 @@ impl<'a> DwgObjectWriter<'a> {
             e.rotation,
             e.height,
             e.width_factor,
-            &e.default_value,
+            plain,
             e.text_generation_flags,
             e.horizontal_alignment as i16,
             e.vertical_alignment as i16,
@@ -4929,11 +4952,6 @@ impl<'a> DwgObjectWriter<'a> {
 
         // R2018+: AttributeType byte
         if self.version.r2018_plus(self.dxf_version) {
-            let att_type = if e.embedded_mtext.is_some() || e.is_multiline {
-                e.mtext_flag.to_value().max(2) as u8
-            } else {
-                1
-            };
             self.writer.write_byte(att_type);
             if att_type > 1 {
                 self.write_embedded_attribute_mtext(
@@ -4977,6 +4995,13 @@ impl<'a> DwgObjectWriter<'a> {
 
     fn write_attribute_entity(&mut self, e: &AttributeEntity) {
         self.entity_preamble(common::OBJ_ATTRIB, &e.common);
+        let (plain, att_type) = attribute_text(
+            &e.value,
+            e.single_line_value.as_deref(),
+            self.version.r2018_plus(self.dxf_version)
+                && (e.embedded_mtext.is_some() || e.is_multiline || e.mtext_flag != MTextFlag::SingleLine),
+            MTextFlag::MultiLine,
+        );
 
         // writeTextEntity portion
         self.write_text_entity_data(
@@ -4988,7 +5013,7 @@ impl<'a> DwgObjectWriter<'a> {
             e.rotation,
             e.height,
             e.width_factor,
-            &e.value,
+            plain,
             e.text_generation_flags,
             e.horizontal_alignment as i16,
             e.vertical_alignment as i16,
@@ -5011,11 +5036,6 @@ impl<'a> DwgObjectWriter<'a> {
 
         // R2018+: AttributeType byte
         if self.version.r2018_plus(self.dxf_version) {
-            let att_type = if e.embedded_mtext.is_some() || e.is_multiline {
-                e.mtext_flag.to_value().max(2) as u8
-            } else {
-                1
-            };
             self.writer.write_byte(att_type);
             if att_type > 1 {
                 self.write_embedded_attribute_mtext(

@@ -1,4 +1,8 @@
-use crate::entities::{EntityType, Line, Polyline3D};
+use crate::entities::attribute_definition::MTextFlag;
+use crate::entities::{
+    AttributeDefinition, AttributeEntity, Dimension, DimensionLinear, EntityType, Insert, Line,
+    MText, Polyline3D, Table, TableCell,
+};
 use crate::objects::{ObjectType, SortEntitiesTable};
 use crate::{
     CadDocument, DwgReadOptions, DwgReader, DwgWriteOptions, DwgWriter, DxfVersion, Handle, Vector3,
@@ -38,6 +42,333 @@ fn line(doc: &mut CadDocument, y: f64) -> Handle {
     .unwrap()
 }
 
+fn assert_captured(doc: &CadDocument) {
+    let current = doc.record_values();
+    let keep = doc.unchanged_raw_records(doc.version);
+    assert!(!doc.raw_records.is_empty());
+    let mut missing = BTreeSet::new();
+    for (&h, (code, _)) in &doc.raw_records {
+        let owner = doc.raw_record_owners.get(&h).copied().unwrap_or(h);
+        if !doc.record_snapshots.contains_key(&owner)
+            || doc.record_snapshots.get(&owner) != current.get(&owner)
+            || !keep.contains(&h)
+        {
+            missing.insert((h, *code, owner));
+        }
+    }
+    assert!(missing.is_empty(), "changed after read (handle, type, owner): {missing:X?}");
+}
+
+fn multiline(version: DxfVersion) -> (CadDocument, Handle, Handle) {
+    let mut doc = CadDocument::with_version(version);
+    let mut block = crate::tables::BlockRecord::new("LABEL");
+    block.handle = doc.allocate_handle();
+    block.block_entity_handle = doc.allocate_handle();
+    block.block_end_handle = doc.allocate_handle();
+    doc.block_records.add(block).unwrap();
+    let mut def = AttributeDefinition::simple("TITLE");
+    def.is_multiline = true;
+    def.mtext_flag = MTextFlag::MultiLine;
+    def.default_value = "Default\\Psecond".into();
+    let mut text = MText::with_value(&def.default_value, Vector3::ZERO);
+    text.rectangle_width = 12.0;
+    text.extents_width = 8.5;
+    text.extents_height = 3.25;
+    text.line_spacing_factor = 1.25;
+    text.rectangle_height = Some(6.5);
+    def.embedded_mtext = Some(Box::new(text));
+    let att = AttributeEntity::from_definition(&def, Some("Value\\Psecond".into()));
+    let mut insert = Insert::new("LABEL", Vector3::UNIT_X);
+    insert.attributes.push(att);
+    let d = doc.add_entity_to_block(EntityType::AttributeDefinition(def), "LABEL").unwrap();
+    let i = doc.add_entity(EntityType::Insert(insert)).unwrap();
+    (doc, d, i)
+}
+
+fn check_multiline(doc: &CadDocument, d: Handle, i: Handle) {
+    let EntityType::AttributeDefinition(def) = doc.get_entity(d).unwrap() else { panic!() };
+    let EntityType::Insert(insert) = doc.get_entity(i).unwrap() else { panic!() };
+    assert_eq!(insert.attributes.len(), 1);
+    assert_eq!(def.mtext_flag, MTextFlag::ConstantMultiLine);
+    assert_eq!(insert.attributes[0].mtext_flag, MTextFlag::MultiLine);
+    for (text, expected) in [
+        (&def.embedded_mtext, "Default\\Psecond"),
+        (&insert.attributes[0].embedded_mtext, "Value\\Psecond"),
+    ] {
+        let m = text.as_ref().expect("embedded MTEXT");
+        assert_eq!(m.value, expected);
+        assert_eq!(m.extents_width, 8.5, "42");
+        assert_eq!(m.extents_height, 3.25, "43");
+        assert_eq!(m.line_spacing_factor, 1.25, "44");
+        assert_eq!(m.rectangle_height, Some(6.5), "46");
+    }
+}
+
+#[test]
+fn multiline_nan_extents_still_copy_until_edited() {
+    let (mut doc, d, i) = multiline(DxfVersion::AC1032);
+    let EntityType::AttributeDefinition(def) = doc.get_entity_mut(d).unwrap() else { panic!() };
+    def.embedded_mtext.as_mut().unwrap().extents_height = f64::NAN;
+    let EntityType::Insert(insert) = doc.get_entity_mut(i).unwrap() else { panic!() };
+    insert.attributes[0].embedded_mtext.as_mut().unwrap().extents_width = f64::NAN;
+    let mut decoded = read(DwgWriter::write_to_vec(&doc).unwrap());
+    assert_captured(&decoded);
+    assert_changes(&decoded, &save(&decoded), &[]);
+    let EntityType::Insert(insert) = decoded.get_entity_mut(i).unwrap() else { panic!() };
+    let child = insert.attributes[0].common.handle;
+    insert.attributes[0].set_value("edited\\Psecond");
+    let keep = decoded.unchanged_raw_records(decoded.version);
+    assert!(keep.contains(&d.value()));
+    assert!(!keep.contains(&i.value()));
+    assert!(!keep.contains(&child.value()));
+    let edited = save(&decoded);
+    let EntityType::Insert(insert) = edited.get_entity(i).unwrap() else { panic!() };
+    let att = &insert.attributes[0];
+    assert_eq!(att.single_line_value.as_deref(), Some("edited"));
+    assert_eq!(att.embedded_mtext.as_ref().unwrap().value, "edited\\Psecond");
+    assert!(att.embedded_mtext.as_ref().unwrap().extents_width.is_nan());
+}
+
+#[test]
+fn native_multiline_flag_writes_an_embedded_object() {
+    let (mut doc, d, i) = multiline(DxfVersion::AC1032);
+    let EntityType::AttributeDefinition(def) = doc.get_entity_mut(d).unwrap() else { panic!() };
+    def.embedded_mtext = None;
+    def.is_multiline = false;
+    let EntityType::Insert(insert) = doc.get_entity_mut(i).unwrap() else { panic!() };
+    insert.attributes[0].embedded_mtext = None;
+    insert.attributes[0].is_multiline = false;
+    let decoded = read(DwgWriter::write_to_vec(&doc).unwrap());
+    let EntityType::AttributeDefinition(def) = decoded.get_entity(d).unwrap() else { panic!() };
+    let EntityType::Insert(insert) = decoded.get_entity(i).unwrap() else { panic!() };
+    assert_eq!(def.embedded_mtext.as_ref().unwrap().value, "Default\\Psecond");
+    assert_eq!(insert.attributes[0].embedded_mtext.as_ref().unwrap().value, "Value\\Psecond");
+}
+
+#[test]
+fn native_multiline_attributes_keep_separate_plain_text() {
+    let (mut doc, d, i) = multiline(DxfVersion::AC1032);
+    let EntityType::AttributeDefinition(def) = doc.get_entity_mut(d).unwrap() else { panic!() };
+    def.single_line_value = Some("plain default".into());
+    let EntityType::Insert(insert) = doc.get_entity_mut(i).unwrap() else { panic!() };
+    insert.attributes[0].single_line_value = Some("plain value".into());
+    let decoded = read(DwgWriter::write_to_vec(&doc).unwrap());
+    check_multiline(&decoded, d, i);
+    let EntityType::AttributeDefinition(def) = decoded.get_entity(d).unwrap() else { panic!() };
+    let EntityType::Insert(insert) = decoded.get_entity(i).unwrap() else { panic!() };
+    assert_eq!(def.single_line_value.as_deref(), Some("plain default"));
+    assert_eq!(insert.attributes[0].single_line_value.as_deref(), Some("plain value"));
+}
+
+#[test]
+fn multiline_attributes_encode_without_raw_records() {
+    for version in [DxfVersion::AC1032, DxfVersion::AC1027, DxfVersion::AC1024, DxfVersion::AC1021, DxfVersion::AC1018, DxfVersion::AC1015] {
+        let (doc, d, i) = multiline(version);
+        let decoded = read(DwgWriter::write_to_vec(&doc).unwrap());
+        check_multiline(&decoded, d, i);
+        assert_captured(&decoded);
+    }
+}
+
+#[test]
+fn multiline_attributes_preserve_source_records() {
+    for version in [DxfVersion::AC1027, DxfVersion::AC1032] {
+        let (mut doc, d, i) = multiline(version);
+        if version < DxfVersion::AC1032 {
+            crate::io::dxf::multiline_attributes::split(&mut doc);
+        }
+        let decoded = read(DwgWriter::write_to_vec(&doc).unwrap());
+        assert_captured(&decoded);
+        assert_changes(&decoded, &save(&decoded), &[]);
+        check_multiline(&decoded, d, i);
+    }
+}
+
+#[test]
+fn captured_records_match_immediately_after_read() {
+    let (mut doc, _, _) = multiline(DxfVersion::AC1032);
+    let mut table = Table::new(Vector3::ZERO, 1, 1);
+    table.rows[0].cells[0] = TableCell::text("Name");
+    let dimension = Dimension::Linear(DimensionLinear::new(Vector3::ZERO, Vector3::UNIT_X));
+    let mut handles = vec![];
+    let (a, b, c, d) = (Vector3::ZERO, Vector3::UNIT_X, Vector3::UNIT_Y, Vector3::UNIT_Z);
+    for entity in vec![
+        EntityType::Point(Default::default()),
+        EntityType::Line(Default::default()),
+        EntityType::Circle(Default::default()),
+        EntityType::Arc(Default::default()),
+        EntityType::Ellipse(Default::default()),
+        EntityType::Polyline(Default::default()),
+        EntityType::Polyline2D(Default::default()),
+        EntityType::Polyline3D(Polyline3D::from_points(vec![a, b, c])),
+        EntityType::LwPolyline(Default::default()),
+        EntityType::Text(Default::default()),
+        EntityType::Spline(Default::default()),
+        EntityType::Helix(Default::default()),
+        EntityType::Hatch(Default::default()),
+        EntityType::Solid(crate::entities::Solid::new(a, b, c, d)),
+        EntityType::Face3D(crate::entities::Face3D::new(a, b, c, d)),
+        EntityType::Ray(Default::default()),
+        EntityType::XLine(Default::default()),
+        EntityType::Viewport(Default::default()),
+        EntityType::Leader(Default::default()),
+        EntityType::MultiLeader(Default::default()),
+        EntityType::MLine(Default::default()),
+        EntityType::Mesh(Default::default()),
+        EntityType::RasterImage(Default::default()),
+        EntityType::Solid3D(Default::default()),
+        EntityType::Region(Default::default()),
+        EntityType::Body(Default::default()),
+        EntityType::Surface(Box::new(crate::entities::Surface::new(Default::default()))),
+        EntityType::Tolerance(Default::default()),
+        EntityType::PolyfaceMesh(Default::default()),
+        EntityType::Wipeout(Default::default()),
+        EntityType::Shape(Default::default()),
+        EntityType::Underlay(Default::default()),
+        EntityType::Ole2Frame(Default::default()),
+        EntityType::PolygonMesh(Default::default()),
+        EntityType::Light(Default::default()),
+        EntityType::SectionSymbol(Default::default()),
+        EntityType::ViewBorder(Default::default()),
+        EntityType::MText(Box::new(MText::with_value("One\\PTwo", Vector3::ZERO))),
+        EntityType::Dimension(Box::new(dimension)),
+        EntityType::Table(Box::new(table)),
+    ] {
+        handles.push(doc.add_entity(entity).unwrap());
+    }
+    for (name, class) in [("FIELD", "AcDbField"), ("FIELDLIST", "AcDbFieldList")] {
+        doc.classes.add_or_update(crate::classes::DxfClass::new(name, class));
+    }
+    for mut object in vec![
+        ObjectType::XRecord(Default::default()),
+        ObjectType::MLineStyle(Default::default()),
+        ObjectType::ImageDefinition(Default::default()),
+        ObjectType::UnderlayDefinition(Default::default()),
+        ObjectType::PlotSettings(Default::default()),
+        ObjectType::MultiLeaderStyle(Default::default()),
+        ObjectType::TableStyle(Default::default()),
+        ObjectType::TableContent(Box::new(Table::new(a, 1, 1))),
+        ObjectType::TableTemplate(Box::new(Table::new(a, 1, 1))),
+        ObjectType::Scale(Default::default()),
+        ObjectType::DictionaryVariable(Default::default()),
+        ObjectType::VisualStyle(Default::default()),
+        ObjectType::Material(Default::default()),
+        ObjectType::ImageDefinitionReactor(crate::objects::ImageDefinitionReactor::new(handles[0])),
+        ObjectType::GeoData(Default::default()),
+        ObjectType::SpatialFilter(Default::default()),
+        ObjectType::RasterVariables(Default::default()),
+        ObjectType::BookColor(Default::default()),
+        ObjectType::PlaceHolder(Default::default()),
+        ObjectType::DictionaryWithDefault(Default::default()),
+        ObjectType::WipeoutVariables(Default::default()),
+        ObjectType::BlockVisibilityParameter(Default::default()),
+        ObjectType::ClassObject(crate::objects::ClassObject::new(
+            crate::objects::ClassObjectData::SectionManager(Default::default()),
+        )),
+        ObjectType::DataObject(Default::default()),
+        ObjectType::Field(Default::default()),
+        ObjectType::FieldList(Default::default()),
+    ] {
+        let h = doc.allocate_handle();
+        object.set_handle(h);
+        doc.objects.insert(h, object);
+        handles.push(h);
+    }
+    doc.create_group("geometry", &handles[..3]).unwrap();
+    let decoded = read(DwgWriter::write_to_vec(&doc).unwrap());
+    for h in handles {
+        assert!(decoded.raw_records.contains_key(&h.value()), "{h:?} {:?}", doc.objects.get(&h));
+    }
+    assert_captured(&decoded);
+}
+
+#[test]
+fn nan_in_object_table_and_xdata_copy_until_edited() {
+    use crate::objects::{XRecord, XRecordEntry};
+    use crate::tables::View;
+    use crate::xdata::{ExtendedDataRecord, XDataValue};
+
+    let mut doc = CadDocument::with_version(DxfVersion::AC1032);
+    let mut xr = XRecord::named("NAN_TEST");
+    let xr_h = doc.allocate_handle();
+    xr.handle = xr_h;
+    xr.entries.push(XRecordEntry::double(40, f64::NAN));
+    doc.objects.insert(xr_h, ObjectType::XRecord(xr));
+
+    let mut view = View::new("NAN_VIEW");
+    let view_h = doc.allocate_handle();
+    view.handle = view_h;
+    view.height = f64::NAN;
+    doc.views.add(view).unwrap();
+
+    let mut xd = crate::xdata::ExtendedData::new();
+    let mut rec = ExtendedDataRecord::new("ACAD");
+    rec.values.push(XDataValue::Real(f64::NAN));
+    xd.add_record(rec);
+    let layer_h = doc.layers.get("0").unwrap().handle;
+    doc.object_xdata.insert(layer_h, xd);
+
+    let mut decoded = read(DwgWriter::write_to_vec(&doc).unwrap());
+    assert_captured(&decoded);
+    assert_changes(&decoded, &save(&decoded), &[]);
+
+    let ObjectType::XRecord(xr) = decoded.objects.get_mut(&xr_h).unwrap() else {
+        panic!()
+    };
+    xr.entries[0] = XRecordEntry::double(40, 2.5);
+    assert_changes(&decoded, &save(&decoded), &[xr_h]);
+}
+
+#[test]
+fn editing_pre_r2018_multiline_attribute_preserves_other_and_keeps_mtext() {
+    let (mut doc, d, i) = multiline(DxfVersion::AC1027);
+    crate::io::dxf::multiline_attributes::split(&mut doc);
+    let mut decoded = read(DwgWriter::write_to_vec(&doc).unwrap());
+    assert_captured(&decoded);
+    let EntityType::Insert(insert) = decoded.get_entity_mut(i).unwrap() else {
+        panic!()
+    };
+    insert.attributes[0].set_value("Edited\\Psecond");
+    let keep = decoded.unchanged_raw_records(decoded.version);
+    assert!(keep.contains(&d.value()));
+    assert!(!keep.contains(&i.value()));
+    let saved = save(&decoded);
+    assert_eq!(saved.raw_records[&d.value()], decoded.raw_records[&d.value()]);
+    let EntityType::Insert(insert) = saved.get_entity(i).unwrap() else {
+        panic!()
+    };
+    assert_eq!(insert.attributes.len(), 1);
+    let m = insert.attributes[0].embedded_mtext.as_ref().expect("embedded MTEXT");
+    assert_eq!(m.value, "Edited\\Psecond");
+    assert_eq!(m.extents_width, 8.5, "42");
+    assert_eq!(m.extents_height, 3.25, "43");
+    assert_eq!(m.line_spacing_factor, 1.25, "44");
+    assert_eq!(m.rectangle_height, Some(6.5), "46");
+}
+
+#[test]
+fn captured_autocad_records_match_immediately_after_read() {
+    for path in [
+        "associative/dimassoc-perpendicular.dwg",
+        "associative/r2010-v2-inline-group.dwg",
+        "dynamic-blocks/lookup.dwg",
+        "dynamic-blocks/point.dwg",
+        "dynamic-blocks/polar.dwg",
+        "dynamic-blocks/xy.dwg",
+        "issue177/annotative_2018.dwg",
+        "issue234/poly_self_intersection.dwg",
+        "viewport-status-flags/viewport-status-flags.dwg",
+        "legacy_escapes/ac1015_held_0.dwg",
+        "legacy_escapes/ac1018_held_0.dwg",
+        "../r2004_short_header_trailer.dwg",
+        "../anonymous-names.dwg",
+        "../mpolygon-fixture.dwg",
+        "../datatable/point_object_id.dwg",
+    ] {
+        assert_captured(&read(std::fs::read(format!("tests/fixtures/{path}")).unwrap()));
+    }
+}
+
 fn drawing(version: DxfVersion) -> (CadDocument, [Handle; 5]) {
     let mut doc = CadDocument::with_version(version);
     let first = line(&mut doc, 1.0);
@@ -59,6 +390,7 @@ fn drawing(version: DxfVersion) -> (CadDocument, [Handle; 5]) {
         ])))
         .unwrap();
     let doc = read(DwgWriter::write_to_vec(&doc).unwrap());
+    assert_captured(&doc);
     let handles = [first, second, group, sort, poly];
     for h in handles {
         assert!(doc.raw_records.contains_key(&h.value()), "{h:?}");

@@ -114,6 +114,8 @@ fn add_records(
         ),
         XRecordEntry::double(40, m.height),
         XRecordEntry::double(41, m.rectangle_width),
+        XRecordEntry::double(42, m.extents_width),
+        XRecordEntry::double(43, m.extents_height),
         XRecordEntry::double(46, m.rectangle_height.unwrap_or(0.0)),
         XRecordEntry::int16(71, m.attachment_point as i16),
         XRecordEntry::int16(72, m.drawing_direction as i16),
@@ -188,8 +190,10 @@ fn split_attrib(doc: &mut CadDocument, a: &AttributeEntity) -> Vec<AttributeEnti
     let mut out = Vec::with_capacity(l.texts.len());
     for (i, text) in l.texts.iter().enumerate() {
         let mut line = a.clone();
-        if i > 0 {
+        if line.common.handle.is_null() || i > 0 {
             line.common.handle = doc.allocate_handle();
+        }
+        if i > 0 {
             let offset = l.step * i as f64;
             line.insertion_point = a.insertion_point + offset;
             line.alignment_point = a.alignment_point + offset;
@@ -207,7 +211,7 @@ fn split_attrib(doc: &mut CadDocument, a: &AttributeEntity) -> Vec<AttributeEnti
     let others: Vec<Handle> = out[1..].iter().map(|line| line.common.handle).collect();
     out[0].common.xdictionary_handle = Some(add_records(
         doc,
-        a.common.handle,
+        out[0].common.handle,
         &others,
         2,
         &l,
@@ -261,39 +265,60 @@ fn split_attdef(doc: &mut CadDocument, a: &AttributeDefinition) -> Vec<Attribute
     out
 }
 
-fn is_multiline(flag: bool, embedded: Option<&MText>) -> bool {
-    flag || embedded.is_some()
+fn is_multiline(flag: bool, mtext_flag: MTextFlag, embedded: Option<&MText>) -> bool {
+    flag || mtext_flag != MTextFlag::SingleLine || embedded.is_some()
 }
 
 /// Whether [`split`] has anything to do.
 pub(crate) fn has_multiline_attributes(doc: &CadDocument) -> bool {
-    doc.entities().any(|e| match e {
-        EntityType::AttributeDefinition(a) => {
-            is_multiline(a.is_multiline, a.embedded_mtext.as_deref())
+    has_unpreserved_multiline_attributes(doc, &std::collections::HashSet::new())
+}
+
+/// Whether [`split_except`] has any non-preserved multiline attributes to split.
+pub(crate) fn has_unpreserved_multiline_attributes(
+    doc: &CadDocument,
+    preserved: &std::collections::HashSet<u64>,
+) -> bool {
+    doc.entities().any(|e| {
+        if preserved.contains(&e.common().handle.value()) {
+            return false;
         }
-        EntityType::Insert(i) => i
-            .attributes
-            .iter()
-            .any(|a| is_multiline(a.is_multiline, a.embedded_mtext.as_deref())),
-        _ => false,
+        match e {
+            EntityType::AttributeDefinition(a) => {
+                is_multiline(a.is_multiline, a.mtext_flag, a.embedded_mtext.as_deref())
+            }
+            EntityType::Insert(i) => i
+                .attributes
+                .iter()
+                .any(|a| is_multiline(a.is_multiline, a.mtext_flag, a.embedded_mtext.as_deref())),
+            _ => false,
+        }
     })
 }
 
 /// Write side: replace every multiline attribute by AutoCAD's pre-R2018 lines.
 pub(crate) fn split(doc: &mut CadDocument) {
+    split_except(doc, &std::collections::HashSet::new());
+}
+
+/// Leave compounds that the DWG writer will copy verbatim in their merged form.
+pub(crate) fn split_except(doc: &mut CadDocument, preserved: &std::collections::HashSet<u64>) {
     let mut inserts = Vec::new();
     let mut attdefs = Vec::new();
     for e in doc.entities() {
+        if preserved.contains(&e.common().handle.value()) {
+            continue;
+        }
         match e {
             EntityType::Insert(i)
                 if i.attributes
                     .iter()
-                    .any(|a| is_multiline(a.is_multiline, a.embedded_mtext.as_deref())) =>
+                    .any(|a| is_multiline(a.is_multiline, a.mtext_flag, a.embedded_mtext.as_deref())) =>
             {
                 inserts.push(i.common.handle)
             }
             EntityType::AttributeDefinition(a)
-                if is_multiline(a.is_multiline, a.embedded_mtext.as_deref()) =>
+                if is_multiline(a.is_multiline, a.mtext_flag, a.embedded_mtext.as_deref()) =>
             {
                 attdefs.push(a.clone())
             }
@@ -306,7 +331,7 @@ pub(crate) fn split(doc: &mut CadDocument) {
         };
         let mut attributes = Vec::new();
         for a in &insert.attributes {
-            if is_multiline(a.is_multiline, a.embedded_mtext.as_deref()) {
+            if is_multiline(a.is_multiline, a.mtext_flag, a.embedded_mtext.as_deref()) {
                 attributes.extend(split_attrib(doc, a));
             } else {
                 attributes.push(a.clone());
@@ -495,6 +520,16 @@ fn take_record(
     Some((parsed, drop, keep))
 }
 
+// A DWG save can only reuse these records together with the merged entity.
+// ATTRIBs already belong to the INSERT, so keep that as the sole owner.
+fn capture_folded(doc: &mut CadDocument, owner: Handle, children: &[Handle]) {
+    for child in children {
+        if doc.raw_records.contains_key(&child.value()) {
+            doc.raw_record_owners.insert(child.value(), owner.value());
+        }
+    }
+}
+
 /// Read side: turn AutoCAD's pre-R2018 lines back into one multiline attribute.
 pub(crate) fn merge(doc: &mut CadDocument) {
     let mut drop_objects = Vec::new();
@@ -535,6 +570,7 @@ pub(crate) fn merge(doc: &mut CadDocument) {
     };
     let mut keep_dictionaries = Vec::new();
     for (handle, (mut record, drop, keep)) in attdefs {
+        let start = drop_objects.len();
         drop_objects.extend(drop);
         keep_dictionaries.extend(keep);
         // Only other ATTDEF lines of the same block, never this one or
@@ -556,6 +592,8 @@ pub(crate) fn merge(doc: &mut CadDocument) {
                 .join("\\P");
         }
         drop_objects.extend(line_dictionaries(doc, &record.others));
+        capture_folded(doc, handle, &drop_objects[start..]);
+        capture_folded(doc, handle, &record.others);
         drop_lines.extend(&record.others);
         if let Some(EntityType::AttributeDefinition(a)) = doc.get_entity_mut(handle) {
             a.tag = record.tag;
@@ -570,6 +608,7 @@ pub(crate) fn merge(doc: &mut CadDocument) {
         }
     }
     for (handle, found) in inserts {
+        let start = drop_objects.len();
         let Some(EntityType::Insert(insert)) = doc.get_entity_mut(handle) else {
             continue;
         };
@@ -617,6 +656,7 @@ pub(crate) fn merge(doc: &mut CadDocument) {
         insert
             .attributes
             .retain(|a| !gone.contains(&a.common.handle));
+        capture_folded(doc, handle, &drop_objects[start..]);
     }
     for handle in drop_lines {
         doc.remove_entity(handle);

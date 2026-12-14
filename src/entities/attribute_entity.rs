@@ -183,6 +183,7 @@ impl AttributeEntity {
             // MTEXT breaks a line with `\P`; a raw line feed in a plain value would not.
             mtext.value = value.replace("\r\n", "\\P").replace(['\n', '\r'], "\\P");
         }
+        self.single_line_value = None;
         self.value = value;
     }
 

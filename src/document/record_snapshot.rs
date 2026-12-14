@@ -20,10 +20,21 @@ use std::sync::Arc;
 #[cfg(test)]
 mod tests;
 
+/// Mutable entity access detaches the Arc. While it is shared, even a
+/// non-reflexive field (e.g. a NaN MTEXT extent) is guaranteed unchanged.
+#[derive(Debug, Clone)]
+pub(crate) struct SnapshotEntity(Arc<EntityType>);
+
+impl PartialEq for SnapshotEntity {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+
 /// The value one record decoded to.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum RecordValue {
-    Entity(Arc<EntityType>),
+    Entity(SnapshotEntity),
     Object(Box<ObjectType>),
     Layer(Box<Layer>),
     TextStyle(Box<TextStyle>),
@@ -36,7 +47,7 @@ pub(crate) enum RecordValue {
     DimStyle(Box<DimStyle>),
     BlockRecord(Box<BlockRecord>),
     /// BLOCK and ENDBLK each depend on the owner and their own marker data.
-    Marker(Handle, Option<String>, Option<Arc<EntityType>>),
+    Marker(Handle, Option<String>, Option<SnapshotEntity>),
     /// A table control record: the handles of the entries it lists.
     Control(Vec<u64>),
 }
@@ -52,7 +63,26 @@ pub(crate) struct RecordSide {
     links: Option<(Handle, Handle)>,
 }
 
-pub(crate) type RecordSnapshot = (RecordValue, RecordSide);
+#[derive(Debug, Clone)]
+pub(crate) struct RecordSnapshot(RecordValue, RecordSide);
+
+fn reflexive_eq<T: PartialEq + std::fmt::Debug>(a: &T, b: &T) -> bool {
+    if a == b {
+        return true;
+    }
+    // A NaN in an object, table record, or side-car XDATA makes `==`
+    // non-reflexive even when untouched; compare formatted snapshots only when
+    // `a` itself is non-reflexive.
+    #[expect(clippy::eq_op, reason = "detects NaN fields in an unchanged snapshot")]
+    let non_reflexive = a != a;
+    non_reflexive && format!("{a:?}") == format!("{b:?}")
+}
+
+impl PartialEq for RecordSnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        reflexive_eq(&self.0, &other.0) && reflexive_eq(&self.1, &other.1)
+    }
+}
 
 impl CadDocument {
     /// Index INSERT and TABLE references for the block header's reverse links.
@@ -148,7 +178,7 @@ impl CadDocument {
                 reactors: self.reactors_by_handle.get(&handle).cloned(),
                 links: None,
             };
-            out.insert(handle.value(), (value, side));
+            out.insert(handle.value(), RecordSnapshot(value, side));
         };
         // Mutable entity access uses Arc::make_mut, so the snapshot can share
         // the existing allocation until the first edit.
@@ -161,7 +191,7 @@ impl CadDocument {
             }
             put(
                 entity.common().handle,
-                RecordValue::Entity(Arc::clone(entity)),
+                RecordValue::Entity(SnapshotEntity(Arc::clone(entity))),
             );
         }
         #[expect(clippy::iter_over_hash_type, reason = "builds a handle index")]
@@ -220,7 +250,7 @@ impl CadDocument {
                 let marker = self
                     .entity_index
                     .get(&h)
-                    .map(|&i| Arc::clone(&self.entities[i]));
+                    .map(|&i| SnapshotEntity(Arc::clone(&self.entities[i])));
                 put(h, RecordValue::Marker(record.handle, name, marker));
             }
         }
@@ -234,7 +264,7 @@ impl CadDocument {
                     .peekable();
                 let mut prev = Handle::NULL;
                 while let Some(handle) = live.next() {
-                    if let Some((_, side)) = out.get_mut(&handle.value()) {
+                    if let Some(RecordSnapshot(_, side)) = out.get_mut(&handle.value()) {
                         let next = live.peek().copied().unwrap_or(Handle::NULL);
                         side.links = Some((prev, next));
                     }
@@ -278,7 +308,7 @@ impl CadDocument {
             let dangling = current.1.reactors.iter().flatten().any(gone)
                 || current.1.xdictionary.iter().any(gone)
                 || match &current.0 {
-                    RecordValue::Entity(e) => {
+                    RecordValue::Entity(SnapshotEntity(e)) => {
                         let common = e.common();
                         gone(&common.owner_handle)
                             || common.reactors.iter().any(gone)
