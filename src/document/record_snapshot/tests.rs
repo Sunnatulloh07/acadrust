@@ -1523,3 +1523,1071 @@ fn dwg_load_synchronizes_next_handle_above_stale_handseed_objects() {
         high_handle.value()
     );
 }
+
+// ── Round 7: header identity, code page, dates, metadata sections, classes ──
+
+fn patch_ac15_crc(bytes: &mut [u8]) {
+    let crc_at = 0x4F;
+    let crc = crate::io::dwg::crc::crc16(crate::io::dwg::crc::CRC16_SEED, &bytes[..crc_at]);
+    bytes[crc_at..crc_at + 2].copy_from_slice(&crc.to_le_bytes());
+}
+
+#[test]
+fn preserve_mode_emits_source_file_header_identity_bytes_and_maint_version() {
+    let cases: &[(DxfVersion, u8, u8, u8, u8, Option<[u8; 3]>)] = &[
+        // AC1021 saved by a newer AutoCAD (real-world bytes from issue).
+        (
+            DxfVersion::AC1021,
+            0x32,
+            0x03,
+            0x21,
+            0x9E,
+            Some([0x00, 0x21, 0x9E]),
+        ),
+        // AC1021 saved by the 2007 release.
+        (
+            DxfVersion::AC1021,
+            0x1A,
+            0x03,
+            0x1B,
+            0x1A,
+            Some([0x00, 0x00, 0x00]),
+        ),
+        // AC1024 saved by a newer AutoCAD.
+        (
+            DxfVersion::AC1024,
+            0xE2,
+            0x03,
+            0x21,
+            0x37,
+            Some([0x00, 0x21, 0x37]),
+        ),
+        // AC1027 saved by a newer AutoCAD.
+        (
+            DxfVersion::AC1027,
+            0x69,
+            0x03,
+            0x21,
+            0x37,
+            Some([0x00, 0x21, 0x37]),
+        ),
+        // AC1032 with 0x0B=0x00.
+        (
+            DxfVersion::AC1032,
+            0x00,
+            0x03,
+            0x21,
+            0x00,
+            Some([0x00, 0x00, 0x00]),
+        ),
+        // AC1018 with custom identity bytes.
+        (
+            DxfVersion::AC1018,
+            0x12,
+            0x03,
+            0x19,
+            0x12,
+            Some([0x00, 0x19, 0x12]),
+        ),
+        // AC1015 linear layout (no 0x15..0x17 identity bytes).
+        (DxfVersion::AC1015, 0x14, 0x02, 0x1B, 0x14, None),
+    ];
+
+    let preserve = DwgWriteOptions {
+        preserve_unchanged_records: true,
+    };
+
+    for &(version, b0b, b0c, b11, b12, b15_17) in cases {
+        let mut src_doc = CadDocument::with_version(version);
+        line(&mut src_doc, 1.0);
+        let mut src_bytes = DwgWriter::write_to_vec(&src_doc).unwrap();
+        let default_header = src_bytes[..0x18].to_vec();
+
+        src_bytes[0x0B] = b0b;
+        src_bytes[0x0C] = b0c;
+        src_bytes[0x11] = b11;
+        src_bytes[0x12] = b12;
+        if let Some(tail) = b15_17 {
+            src_bytes[0x15..0x18].copy_from_slice(&tail);
+        } else {
+            patch_ac15_crc(&mut src_bytes);
+        }
+
+        let loaded = read(src_bytes);
+        let (out_bytes, report) = DwgWriter::write_to_vec_with_report(&loaded, &preserve).unwrap();
+        assert_eq!(report.encoded_count(), 0, "{version:?}: {report}");
+        assert_eq!(report.dropped_count(), 0, "{version:?}: {report}");
+
+        assert_eq!(out_bytes[0x0B], b0b, "{version:?}: byte 0x0B");
+        assert_eq!(out_bytes[0x0C], b0c, "{version:?}: byte 0x0C");
+        assert_eq!(out_bytes[0x11], b11, "{version:?}: byte 0x11");
+        assert_eq!(out_bytes[0x12], b12, "{version:?}: byte 0x12");
+        if let Some(tail) = b15_17 {
+            assert_eq!(&out_bytes[0x15..0x18], &tail, "{version:?}: bytes 0x15..0x18");
+        }
+
+        // Output must remain readable (classes/header extra-RL gate matches 0x0B).
+        let reloaded = read(out_bytes);
+        assert_eq!(reloaded.entities().count(), loaded.entities().count());
+
+        // Edited save in preserve mode still keeps identity bytes and uses the
+        // source maintenance version in the regenerated AuxHeader.
+        let mut edited = loaded.clone();
+        line(&mut edited, 2.0);
+        let (edited_bytes, edited_report) =
+            DwgWriter::write_to_vec_with_report(&edited, &preserve).unwrap();
+        assert!(edited_report.encoded_count() > 0);
+        assert_eq!(edited_bytes[0x0B], b0b, "{version:?}: edited byte 0x0B");
+        assert_eq!(edited_bytes[0x11], b11, "{version:?}: edited byte 0x11");
+        assert_eq!(edited_bytes[0x12], b12, "{version:?}: edited byte 0x12");
+        let mut aux_reader = DwgReader::from_stream(Cursor::new(edited_bytes.clone()));
+        let aux_info = aux_reader.read_file_header().unwrap();
+        let aux_buf = aux_reader
+            .get_section_buffer("AcDb:AuxHeader", &aux_info)
+            .unwrap();
+        if version >= DxfVersion::AC1032 {
+            let aux_maint = i32::from_le_bytes(aux_buf[5..9].try_into().unwrap());
+            assert_eq!(aux_maint, i32::from(b0b), "{version:?}: AuxHeader maint");
+        } else {
+            let aux_maint = i16::from_le_bytes(aux_buf[5..7].try_into().unwrap());
+            assert_eq!(aux_maint, i16::from(b0b), "{version:?}: AuxHeader maint");
+        }
+
+        // Non-preserving write keeps today's defaults (not the patched identity bytes).
+        if version != DxfVersion::AC1032 && version != DxfVersion::AC1015 {
+            let non_preserve = DwgWriter::write_to_vec(&loaded).unwrap();
+            assert_eq!(
+                non_preserve[0x0B], default_header[0x0B],
+                "{version:?}: non-preserving write must keep default 0x0B"
+            );
+            assert_eq!(
+                non_preserve[0x11], default_header[0x11],
+                "{version:?}: non-preserving write must keep default 0x11"
+            );
+            assert_eq!(
+                non_preserve[0x12], default_header[0x12],
+                "{version:?}: non-preserving write must keep default 0x12"
+            );
+            assert_eq!(
+                &non_preserve[0x15..0x18],
+                &default_header[0x15..0x18],
+                "{version:?}: non-preserving write must keep default 0x15..0x18"
+            );
+        }
+    }
+}
+
+#[test]
+fn dwg_code_page_index_roundtrips_through_file_header_for_all_versions() {
+    let preserve = DwgWriteOptions {
+        preserve_unchanged_records: true,
+    };
+
+    // Index 29 (ANSI_1251) across every DWG family.
+    for version in [
+        DxfVersion::AC1015,
+        DxfVersion::AC1018,
+        DxfVersion::AC1021,
+        DxfVersion::AC1024,
+        DxfVersion::AC1027,
+        DxfVersion::AC1032,
+    ] {
+        let mut doc = CadDocument::with_version(version);
+        line(&mut doc, 1.0);
+        let mut bytes = DwgWriter::write_to_vec(&doc).unwrap();
+        bytes[0x13..0x15].copy_from_slice(&29u16.to_le_bytes());
+        if version == DxfVersion::AC1015 {
+            patch_ac15_crc(&mut bytes);
+        }
+
+        let loaded = read(bytes);
+        assert_eq!(loaded.header.code_page, "ANSI_1251", "{version:?}");
+
+        let out_preserve = DwgWriter::write_to_vec_with_options(&loaded, &preserve).unwrap();
+        let got_preserve = u16::from_le_bytes([out_preserve[0x13], out_preserve[0x14]]);
+        assert_eq!(got_preserve, 29, "{version:?}: preserve code page");
+
+        let out_normal = DwgWriter::write_to_vec(&loaded).unwrap();
+        let got_normal = u16::from_le_bytes([out_normal[0x13], out_normal[0x14]]);
+        assert_eq!(got_normal, 29, "{version:?}: non-preserve code page");
+    }
+
+    // Table-driven check across every known DWG code page index (1..=44) on AC1021 & AC1024.
+    for version in [DxfVersion::AC1021, DxfVersion::AC1024] {
+        let mut base = CadDocument::with_version(version);
+        line(&mut base, 1.0);
+        let base_bytes = DwgWriter::write_to_vec(&base).unwrap();
+        for index in 1u16..=44 {
+            let mut patched = base_bytes.clone();
+            patched[0x13..0x15].copy_from_slice(&index.to_le_bytes());
+            let loaded = read(patched);
+            let saved_bytes = DwgWriter::write_to_vec_with_options(&loaded, &preserve).unwrap();
+            let got = u16::from_le_bytes([saved_bytes[0x13], saved_bytes[0x14]]);
+            assert_eq!(got, index, "{version:?}: code page index {index}");
+        }
+    }
+}
+
+#[test]
+fn dwg_header_dates_roundtrip_as_exact_day_ms_integers() {
+    use crate::io::dwg::dwg_stream_readers::bit_reader::DwgBitReader;
+    use crate::io::dwg::dwg_stream_readers::merged_reader::DwgMergedReader;
+    use crate::io::dwg::dwg_version::DwgVersion;
+
+    // Extract the 4 raw (day, ms) pairs (TDCREATE, TDUPDATE, TDINDWG, TDUSRTIMER)
+    // directly from an AcDb:Header section buffer by scanning past the fixed prefix
+    // up to menu_name.
+    fn extract_header_date_pairs(
+        dwg_bytes: &[u8],
+        version: DxfVersion,
+    ) -> [(i32, i32); 4] {
+        let mut reader = DwgReader::from_stream(Cursor::new(dwg_bytes));
+        let info = reader.read_file_header().unwrap();
+        let data = reader.get_section_buffer("AcDb:Header", &info).unwrap();
+        let mut size_offset = 20;
+        if DwgVersion::has_section_extra_rl(version, info.acad_maintenance_version) {
+            size_offset += 4;
+        }
+        let section_size =
+            i32::from_le_bytes(data[16..20].try_into().unwrap()) as usize;
+        let section_data = data[size_offset..size_offset + section_size].to_vec();
+
+        enum R {
+            Bit(DwgBitReader),
+            Merged(DwgMergedReader),
+        }
+        impl R {
+            fn b(&mut self) -> bool {
+                match self {
+                    R::Bit(r) => r.read_bit(),
+                    R::Merged(r) => r.read_bit(),
+                }
+            }
+            fn bs(&mut self) -> i16 {
+                match self {
+                    R::Bit(r) => r.read_bit_short(),
+                    R::Merged(r) => r.read_bit_short(),
+                }
+            }
+            fn bl(&mut self) -> i32 {
+                match self {
+                    R::Bit(r) => r.read_bit_long(),
+                    R::Merged(r) => r.read_bit_long(),
+                }
+            }
+            fn bll(&mut self) -> i64 {
+                match self {
+                    R::Bit(r) => r.read_bit_long_long(),
+                    R::Merged(r) => r.read_bit_long_long(),
+                }
+            }
+            fn bd(&mut self) -> f64 {
+                match self {
+                    R::Bit(r) => r.read_bit_double(),
+                    R::Merged(r) => r.read_bit_double(),
+                }
+            }
+            fn tv(&mut self) -> String {
+                match self {
+                    R::Bit(r) => r.read_variable_text(),
+                    R::Merged(r) => r.read_variable_text(),
+                }
+            }
+            fn h(&mut self) -> u64 {
+                match self {
+                    R::Bit(r) => r.read_handle(),
+                    R::Merged(r) => r.read_handle(),
+                }
+            }
+            fn pair(&mut self) -> (i32, i32) {
+                (self.bl(), self.bl())
+            }
+        }
+        let mut r = if version >= DxfVersion::AC1021 {
+            let mut m = DwgMergedReader::new(section_data, version, 0);
+            let total_bits = m.main_mut().read_raw_long() as i64;
+            m.setup_text_and_handle(total_bits);
+            R::Merged(m)
+        } else {
+            let dwg = DwgVersion::from_dxf_version(version).unwrap();
+            R::Bit(DwgBitReader::new(section_data, dwg, version))
+        };
+
+        if version >= DxfVersion::AC1027 {
+            r.bll();
+        }
+        for _ in 0..4 {
+            r.bd();
+        }
+        for _ in 0..4 {
+            r.tv();
+        }
+        r.bl();
+        r.bl();
+        if version <= DxfVersion::AC1014 {
+            r.bs();
+        }
+        if version < DxfVersion::AC1018 {
+            r.h();
+        }
+        // Drawing mode flags (mirrors header_reader.rs lines 330..385).
+        // 2 bits + optional R13-14 bit + 7 bits + optional R13-14 bit + optional R2004+ bit
+        // + 4 bits + optional 2 R13-14 bits + 2 bits + optional R13-14 bit + 3 bits
+        // + optional R13-14 bit + 2 bits + proxy_graphics (BS) + optional R13-14 drag_mode (BS).
+        for _ in 0..9 {
+            r.b();
+        }
+        if version <= DxfVersion::AC1014 {
+            r.b();
+            r.b();
+        }
+        if version >= DxfVersion::AC1018 {
+            r.b();
+        }
+        for _ in 0..11 {
+            r.b();
+        }
+        if version <= DxfVersion::AC1014 {
+            for _ in 0..4 {
+                r.b();
+            }
+        }
+        r.bs(); // proxy_graphics
+        if version <= DxfVersion::AC1014 {
+            r.bs(); // drag_mode
+        }
+        // tree_depth..angular_unit_precision (5 BS)
+        for _ in 0..5 {
+            r.bs();
+        }
+        if version <= DxfVersion::AC1014 {
+            r.bs();
+        }
+        r.bs(); // attribute_visibility
+        if version <= DxfVersion::AC1014 {
+            r.bs();
+        }
+        r.bs(); // point_display_mode
+        if version <= DxfVersion::AC1014 {
+            r.bs();
+        }
+        if version >= DxfVersion::AC1018 {
+            r.bl();
+            r.bl();
+            r.bl();
+        }
+        // user_int1..text_quality (19 BS)
+        for _ in 0..19 {
+            r.bs();
+        }
+        // scale/size defaults (21 BD)
+        for _ in 0..21 {
+            r.bd();
+        }
+        r.tv(); // menu_name
+
+        let create = r.pair();
+        let update = r.pair();
+        if version >= DxfVersion::AC1018 {
+            r.bl();
+            r.bl();
+            r.bl();
+        }
+        let editing = r.pair();
+        let user = r.pair();
+        [create, update, editing, user]
+    }
+
+    let create_day = 2_457_000i32;
+    let create_ms = 38_474_000i32; // exact ms from the bug report (truncated to 38473999 -> 38473s!)
+    let update_day = 2_459_123i32;
+    let update_ms = 71_234_567i32;
+    let edit_day = 12i32;
+    let edit_ms = 34_567_891i32;
+    let user_day = 3i32;
+    let user_ms = 12_345_679i32;
+
+    let preserve = DwgWriteOptions {
+        preserve_unchanged_records: true,
+    };
+
+    for version in [
+        DxfVersion::AC1015,
+        DxfVersion::AC1018,
+        DxfVersion::AC1021,
+        DxfVersion::AC1024,
+        DxfVersion::AC1027,
+        DxfVersion::AC1032,
+    ] {
+        let mut doc = CadDocument::with_version(version);
+        doc.header.universal_create_date_julian =
+            create_day as f64 + create_ms as f64 / 86_400_000.0;
+        doc.header.create_date_julian = doc.header.universal_create_date_julian;
+        doc.header.universal_update_date_julian =
+            update_day as f64 + update_ms as f64 / 86_400_000.0;
+        doc.header.update_date_julian = doc.header.universal_update_date_julian;
+        doc.header.total_editing_time = edit_day as f64 + edit_ms as f64 / 86_400_000.0;
+        doc.header.user_elapsed_time = user_day as f64 + user_ms as f64 / 86_400_000.0;
+        line(&mut doc, 1.0);
+
+        let src_bytes = DwgWriter::write_to_vec(&doc).unwrap();
+        let expected = [
+            (create_day, create_ms),
+            (update_day, update_ms),
+            (edit_day, edit_ms),
+            (user_day, user_ms),
+        ];
+        assert_eq!(
+            extract_header_date_pairs(&src_bytes, version),
+            expected,
+            "{version:?}: initial write must round to nearest ms"
+        );
+
+        let loaded = read(src_bytes);
+        let saved_bytes = DwgWriter::write_to_vec_with_options(&loaded, &preserve).unwrap();
+        assert_eq!(
+            extract_header_date_pairs(&saved_bytes, version),
+            expected,
+            "{version:?}: preserve round-trip date pairs"
+        );
+    }
+}
+
+#[test]
+fn preserve_mode_preserves_metadata_sections_verbatim_and_regenerates_appinfo() {
+    use crate::io::dwg::file_headers::{section_names, DwgFileHeaderWriterAC18};
+
+    let version = DxfVersion::AC1024;
+    let mut base = CadDocument::with_version(version);
+    line(&mut base, 1.0);
+    let base_bytes = DwgWriter::write_to_vec(&base).unwrap();
+
+    // Extract required core sections from acadrust's own AC1024 output, then
+    // assemble a synthetic AC1024 DWG carrying custom metadata sections and NO
+    // AcDb:FileDepList.
+    let mut r = DwgReader::from_stream(Cursor::new(&base_bytes));
+    let info = r.read_file_header().unwrap();
+    let header_buf = r.get_section_buffer(section_names::HEADER, &info).unwrap();
+    let classes_buf = r.get_section_buffer(section_names::CLASSES, &info).unwrap();
+    let objects_buf = r
+        .get_section_buffer(section_names::ACDB_OBJECTS, &info)
+        .unwrap();
+    let handles_buf = r.get_section_buffer(section_names::HANDLES, &info).unwrap();
+
+    let custom_summary = {
+        let mut s = r
+            .get_section_buffer(section_names::SUMMARY_INFO, &info)
+            .unwrap();
+        // Put non-zero timestamp/trailing bytes that build_summary_info does not emit.
+        let len = s.len();
+        s[len - 4..].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        s
+    };
+    let custom_app_info = b"SOURCE-APPINFO-MUST-NOT-BE-COPIED-0123456789".to_vec();
+    let custom_app_info_history = b"AcDbAppInfoHistory-custom-payload-v7!".to_vec();
+    let custom_rev_history = vec![
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x05, 0x00, 0x00, 0x00, 0x99, 0xAA, 0xBB,
+        0xCC,
+    ];
+    // 6-byte Template (R2007+ UTF-16: 2-byte char_count=1 + 2-byte UTF-16 null + 2-byte measurement=1)
+    let custom_template = vec![0x01, 0x00, 0x00, 0x00, 0x01, 0x00];
+    let mut custom_aux = r
+        .get_section_buffer(section_names::AUX_HEADER, &info)
+        .unwrap();
+    custom_aux[9..13].copy_from_slice(&7i32.to_le_bytes()); // save counter = 7
+    let mut custom_ofs = r
+        .get_section_buffer(section_names::OBJ_FREE_SPACE, &info)
+        .unwrap();
+    custom_ofs[16..24].copy_from_slice(&0xCAFE_BABEu64.to_le_bytes());
+
+    let mut synth = Cursor::new(Vec::new());
+    let mut fhw = DwgFileHeaderWriterAC18::new(version, 0xE2, &mut synth).unwrap();
+    fhw.add_section(&mut synth, section_names::HEADER, &header_buf, true, 0x7400)
+        .unwrap();
+    fhw.add_section(&mut synth, section_names::CLASSES, &classes_buf, true, 0x7400)
+        .unwrap();
+    fhw.add_section(
+        &mut synth,
+        section_names::SUMMARY_INFO,
+        &custom_summary,
+        false,
+        0x100,
+    )
+    .unwrap();
+    // Custom preview: 1 header-only descriptor (no image) with distinct bytes.
+    let preview_cur = synth.position();
+    let preview_base = (preview_cur + preview_cur % 0x20) + 0x20;
+    let custom_preview = {
+        let mut p = Vec::new();
+        p.extend_from_slice(&crate::io::dwg::file_headers::section_definition::start_sentinels::PREVIEW);
+        let overall: u32 = 1 + 9 + 16;
+        p.extend_from_slice(&overall.to_le_bytes());
+        p.push(1); // count = 1 (code 1 header only)
+        p.push(1); // CODE_HEADER
+        p.extend_from_slice(&((preview_base + 16 + 4 + 1 + 9) as u32).to_le_bytes());
+        p.extend_from_slice(&16u32.to_le_bytes());
+        p.extend_from_slice(b"PREVIEW-HDR-1234");
+        p.extend_from_slice(&crate::io::dwg::file_headers::section_definition::end_sentinels::PREVIEW);
+        p
+    };
+    let preview_page = ((custom_preview.len() + 0x1F) & !0x1F).max(0x20);
+    fhw.add_section(
+        &mut synth,
+        section_names::PREVIEW,
+        &custom_preview,
+        false,
+        preview_page,
+    )
+    .unwrap();
+    fhw.add_section(
+        &mut synth,
+        section_names::APP_INFO,
+        &custom_app_info,
+        false,
+        custom_app_info.len().next_multiple_of(0x80),
+    )
+    .unwrap();
+    fhw.add_section(
+        &mut synth,
+        "AcDb:AppInfoHistory",
+        &custom_app_info_history,
+        true,
+        0x7400,
+    )
+    .unwrap();
+    // Intentionally omit AcDb:FileDepList!
+    fhw.add_section(
+        &mut synth,
+        section_names::REV_HISTORY,
+        &custom_rev_history,
+        true,
+        0x7400,
+    )
+    .unwrap();
+    fhw.add_section(
+        &mut synth,
+        section_names::AUX_HEADER,
+        &custom_aux,
+        true,
+        0x7400,
+    )
+    .unwrap();
+    fhw.add_section(
+        &mut synth,
+        section_names::ACDB_OBJECTS,
+        &objects_buf,
+        true,
+        0x7400,
+    )
+    .unwrap();
+    fhw.add_section(
+        &mut synth,
+        section_names::OBJ_FREE_SPACE,
+        &custom_ofs,
+        true,
+        0x7400,
+    )
+    .unwrap();
+    fhw.add_section(
+        &mut synth,
+        section_names::TEMPLATE,
+        &custom_template,
+        true,
+        0x7400,
+    )
+    .unwrap();
+    fhw.add_section(
+        &mut synth,
+        section_names::HANDLES,
+        &handles_buf,
+        true,
+        0x7400,
+    )
+    .unwrap();
+    fhw.write_file(&mut synth).unwrap();
+    let synth_bytes = synth.into_inner();
+
+    let loaded = read(synth_bytes);
+    let preserve = DwgWriteOptions {
+        preserve_unchanged_records: true,
+    };
+    let (out_bytes, report) = DwgWriter::write_to_vec_with_report(&loaded, &preserve).unwrap();
+    assert_eq!(report.encoded_count(), 0, "{report}");
+    assert_eq!(report.dropped_count(), 0, "{report}");
+
+    let mut out_r = DwgReader::from_stream(Cursor::new(&out_bytes));
+    let out_info = out_r.read_file_header().unwrap();
+
+    // 1. AppInfoHistory preserved verbatim.
+    assert_eq!(
+        out_r
+            .get_section_buffer("AcDb:AppInfoHistory", &out_info)
+            .unwrap(),
+        custom_app_info_history
+    );
+    // 2. FileDepList omitted because source lacked it.
+    assert!(
+        !out_info
+            .section_descriptors
+            .iter()
+            .any(|s| s.name == section_names::FILE_DEP_LIST),
+        "AcDb:FileDepList must not be emitted when the source lacked it"
+    );
+    // 3. SummaryInfo, Preview, RevHistory, Template preserved verbatim.
+    assert_eq!(
+        out_r
+            .get_section_buffer(section_names::SUMMARY_INFO, &out_info)
+            .unwrap(),
+        custom_summary
+    );
+    assert_eq!(
+        out_r
+            .get_section_buffer(section_names::PREVIEW, &out_info)
+            .unwrap(),
+        custom_preview
+    );
+    assert_eq!(
+        out_r
+            .get_section_buffer(section_names::REV_HISTORY, &out_info)
+            .unwrap(),
+        custom_rev_history
+    );
+    assert_eq!(
+        out_r
+            .get_section_buffer(section_names::TEMPLATE, &out_info)
+            .unwrap(),
+        custom_template
+    );
+    // 4. AuxHeader and ObjFreeSpace preserved verbatim when nothing changed.
+    assert_eq!(
+        out_r
+            .get_section_buffer(section_names::AUX_HEADER, &out_info)
+            .unwrap(),
+        custom_aux
+    );
+    assert_eq!(
+        out_r
+            .get_section_buffer(section_names::OBJ_FREE_SPACE, &out_info)
+            .unwrap(),
+        custom_ofs
+    );
+    // 5. AppInfo is ALWAYS generated by us, never copied from source.
+    assert_ne!(
+        out_r
+            .get_section_buffer(section_names::APP_INFO, &out_info)
+            .unwrap(),
+        custom_app_info
+    );
+
+    // 6. When something changes, AuxHeader & ObjFreeSpace regenerate (with source maint),
+    // while AppInfoHistory/SummaryInfo/RevHistory/Template stay verbatim.
+    let mut edited = loaded.clone();
+    line(&mut edited, 99.0);
+    let (edited_bytes, edited_report) =
+        DwgWriter::write_to_vec_with_report(&edited, &preserve).unwrap();
+    assert!(edited_report.encoded_count() > 0);
+    let mut ed_r = DwgReader::from_stream(Cursor::new(&edited_bytes));
+    let ed_info = ed_r.read_file_header().unwrap();
+    let ed_aux = ed_r
+        .get_section_buffer(section_names::AUX_HEADER, &ed_info)
+        .unwrap();
+    assert_ne!(ed_aux, custom_aux, "AuxHeader should regenerate on edit");
+    assert_eq!(
+        i16::from_le_bytes(ed_aux[5..7].try_into().unwrap()),
+        0xE2,
+        "Regenerated AuxHeader must use source maintenance version"
+    );
+    let ed_ofs = ed_r
+        .get_section_buffer(section_names::OBJ_FREE_SPACE, &ed_info)
+        .unwrap();
+    assert_ne!(ed_ofs, custom_ofs, "ObjFreeSpace should regenerate on edit");
+    assert_eq!(
+        ed_r.get_section_buffer("AcDb:AppInfoHistory", &ed_info)
+            .unwrap(),
+        custom_app_info_history
+    );
+    assert_eq!(
+        ed_r.get_section_buffer(section_names::TEMPLATE, &ed_info)
+            .unwrap(),
+        custom_template
+    );
+}
+
+#[test]
+fn preserve_mode_keeps_source_class_table_verbatim_and_only_appends_for_new_records() {
+    use crate::entities::{MLine, Wipeout};
+
+    let preserve = DwgWriteOptions {
+        preserve_unchanged_records: true,
+    };
+
+    for version in [DxfVersion::AC1021, DxfVersion::AC1024] {
+        let mut doc = CadDocument::with_version(version);
+        let mut mline = MLine::new();
+        mline.add_vertex(Vector3::new(0.0, 0.0, 0.0));
+        mline.add_vertex(Vector3::new(10.0, 0.0, 0.0));
+        doc.add_entity(EntityType::MLine(mline)).unwrap();
+
+        // Build a source class table without MLINE and without WIPEOUT (numbered
+        // sequentially from 500), plus a custom non-zombie class with dwg_version=0.
+        let mut src_classes = crate::classes::DxfClassCollection::new();
+        for c in doc.classes.iter() {
+            if c.dxf_name.eq_ignore_ascii_case("MLINE")
+                || c.dxf_name.eq_ignore_ascii_case("WIPEOUT")
+            {
+                continue;
+            }
+            let mut copy = c.clone();
+            copy.class_number = 500 + src_classes.len() as i16;
+            src_classes.push_preserving(copy);
+        }
+        let mut custom = crate::classes::DxfClass::new("CUSTOM_SOURCE_OBJ", "AcDbCustomSourceObj");
+        custom.class_number = 500 + src_classes.len() as i16;
+        custom.was_zombie = false;
+        custom.dwg_version = 0;
+        custom.maintenance_version = 0;
+        custom.instance_count = 3;
+        src_classes.push_preserving(custom);
+        doc.classes = src_classes;
+        // Mark as same-version DWG so write_to_vec does not run prepare_legacy_classes
+        // and renumber classes in the synthetic source's object stream.
+        doc.dwg_source_version = Some(version);
+
+        // Write a synthetic source DWG whose AcDb:Classes section is exactly `doc.classes`
+        // (build via DwgWriter then patch the Classes section? No: write_classes directly!).
+        let src_bytes = {
+            let raw = DwgWriter::write_to_vec(&doc).unwrap();
+            // Rebuild with exact `doc.classes` (non-preserve write added MLINE).
+            let mut r = DwgReader::from_stream(Cursor::new(&raw));
+            let info = r.read_file_header().unwrap();
+            let classes_vec: Vec<_> = doc.classes.iter().cloned().collect();
+            let exact_classes_sec =
+                crate::io::dwg::dwg_stream_writers::classes_writer::write_classes(
+                    version,
+                    &classes_vec,
+                    info.acad_maintenance_version,
+                );
+            let mut out = Cursor::new(Vec::new());
+            if version == DxfVersion::AC1021 {
+                let mut fhw =
+                    crate::io::dwg::file_headers::DwgFileHeaderWriterAC21::new(version, &mut out)
+                        .unwrap();
+                for s in &info.section_descriptors {
+                    let data = if s.name == "AcDb:Classes" {
+                        exact_classes_sec.clone()
+                    } else {
+                        r.get_section_buffer(&s.name, &info).unwrap()
+                    };
+                    fhw.add_section(&mut out, &s.name, &data).unwrap();
+                }
+                fhw.write_file(&mut out).unwrap();
+            } else {
+                let mut fhw = crate::io::dwg::file_headers::DwgFileHeaderWriterAC18::new(
+                    version,
+                    info.acad_maintenance_version,
+                    &mut out,
+                )
+                .unwrap();
+                for s in &info.section_descriptors {
+                    if s.name.is_empty() {
+                        continue;
+                    }
+                    let data = if s.name == "AcDb:Classes" {
+                        exact_classes_sec.clone()
+                    } else if s.page_count == 0 {
+                        vec![0u8; s.compressed_size as usize]
+                    } else {
+                        r.get_section_buffer(&s.name, &info).unwrap()
+                    };
+                    let compressed = s.encoding == 2;
+                    let page_size = (s.decompressed_size as usize).max(0x80);
+                    fhw.add_section(&mut out, &s.name, &data, compressed, page_size)
+                        .unwrap();
+                }
+                fhw.write_file(&mut out).unwrap();
+            }
+            out.into_inner()
+        };
+
+        let loaded = read(src_bytes);
+        let source_classes: Vec<_> = loaded.classes.iter().cloned().collect();
+        assert!(
+            !loaded.classes.contains("MLINE"),
+            "{version:?}: synthetic source should not contain MLINE class"
+        );
+
+        // 1. Unchanged preserve save: exact class table equality (every entry, order, number, field).
+        let (out_bytes, report) = DwgWriter::write_to_vec_with_report(&loaded, &preserve).unwrap();
+        assert_eq!(report.encoded_count(), 0, "{version:?}: {report}");
+        let reloaded = read(out_bytes);
+        let saved_classes: Vec<_> = reloaded.classes.iter().cloned().collect();
+        assert_eq!(
+            saved_classes, source_classes,
+            "{version:?}: class table must equal source exactly in preserve mode"
+        );
+
+        // 2. Adding a new WIPEOUT appends only WIPEOUT (and NOT MLINE).
+        let mut with_wipeout = loaded.clone();
+        with_wipeout
+            .add_entity(EntityType::Wipeout(Wipeout::rectangular(
+                Vector3::ZERO,
+                5.0,
+                5.0,
+            )))
+            .unwrap();
+        let out_with_wipeout =
+            DwgWriter::write_to_vec_with_options(&with_wipeout, &preserve).unwrap();
+        let reloaded_w = read(out_with_wipeout);
+        let saved_w: Vec<_> = reloaded_w.classes.iter().cloned().collect();
+        assert!(
+            !reloaded_w.classes.contains("MLINE"),
+            "{version:?}: MLINE class must still not be appended"
+        );
+        assert!(
+            reloaded_w.classes.contains("WIPEOUT"),
+            "{version:?}: WIPEOUT class must be appended for the newly added Wipeout"
+        );
+        assert_eq!(saved_w.len(), source_classes.len() + 1, "{version:?}");
+        assert_eq!(
+            saved_w[..source_classes.len()],
+            source_classes[..],
+            "{version:?}: source classes must keep exact order, numbers, and fields"
+        );
+    }
+}
+
+#[test]
+fn preserve_mode_ac21_metadata_sections_filedeplist_and_encrypted_fallback() {
+    use crate::io::dwg::file_headers::{
+        section_names, DwgFileHeaderWriterAC18, DwgFileHeaderWriterAC21,
+    };
+
+    let preserve = DwgWriteOptions {
+        preserve_unchanged_records: true,
+    };
+
+    // 1. AC1021 with AcDb:AppInfoHistory, custom 6-byte Template, custom SummaryInfo,
+    //    custom Preview, custom RevHistory, custom AuxHeader/ObjFreeSpace, and NO FileDepList.
+    let version = DxfVersion::AC1021;
+    let mut base = CadDocument::with_version(version);
+    line(&mut base, 1.0);
+    let base_bytes = DwgWriter::write_to_vec(&base).unwrap();
+    let mut r = DwgReader::from_stream(Cursor::new(&base_bytes));
+    let info = r.read_file_header().unwrap();
+
+    let custom_app_info = b"AC21-SOURCE-APPINFO-NEVER-COPY".to_vec();
+    let custom_app_info_history = b"AC21-AppInfoHistory-verbatim-bytes!".to_vec();
+    let custom_template = vec![0x01, 0x00, 0x00, 0x00, 0x01, 0x00];
+    let custom_rev_history = vec![
+        0xAA, 0xBB, 0xCC, 0xDD, 0x01, 0x02, 0x03, 0x04, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00,
+    ];
+    let mut custom_summary = r
+        .get_section_buffer(section_names::SUMMARY_INFO, &info)
+        .unwrap();
+    let slen = custom_summary.len();
+    custom_summary[slen - 4..].copy_from_slice(&0x8765_4321u32.to_le_bytes());
+    let mut custom_aux = r
+        .get_section_buffer(section_names::AUX_HEADER, &info)
+        .unwrap();
+    custom_aux[9..13].copy_from_slice(&11i32.to_le_bytes());
+    let mut custom_ofs = r
+        .get_section_buffer(section_names::OBJ_FREE_SPACE, &info)
+        .unwrap();
+    custom_ofs[16..24].copy_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+
+    let mut synth = Cursor::new(Vec::new());
+    let mut fhw = DwgFileHeaderWriterAC21::new(version, &mut synth).unwrap();
+    fhw.add_section(&mut synth, section_names::SUMMARY_INFO, &custom_summary)
+        .unwrap();
+    let preview_base = synth.position();
+    let custom_preview = {
+        let mut p = Vec::new();
+        p.extend_from_slice(
+            &crate::io::dwg::file_headers::section_definition::start_sentinels::PREVIEW,
+        );
+        let overall: u32 = 1 + 9 + 12;
+        p.extend_from_slice(&overall.to_le_bytes());
+        p.push(1);
+        p.push(1);
+        p.extend_from_slice(&((preview_base + 16 + 4 + 1 + 9) as u32).to_le_bytes());
+        p.extend_from_slice(&12u32.to_le_bytes());
+        p.extend_from_slice(b"AC21-PRV-HDR");
+        p.extend_from_slice(
+            &crate::io::dwg::file_headers::section_definition::end_sentinels::PREVIEW,
+        );
+        p
+    };
+    fhw.add_section(&mut synth, section_names::PREVIEW, &custom_preview)
+        .unwrap();
+    fhw.add_section(&mut synth, section_names::APP_INFO, &custom_app_info)
+        .unwrap();
+    fhw.add_section(
+        &mut synth,
+        section_names::APP_INFO_HISTORY,
+        &custom_app_info_history,
+    )
+    .unwrap();
+    // Omit FileDepList.
+    fhw.add_section(&mut synth, section_names::REV_HISTORY, &custom_rev_history)
+        .unwrap();
+    fhw.add_section(
+        &mut synth,
+        section_names::ACDB_OBJECTS,
+        &r.get_section_buffer(section_names::ACDB_OBJECTS, &info)
+            .unwrap(),
+    )
+    .unwrap();
+    fhw.add_section(&mut synth, section_names::OBJ_FREE_SPACE, &custom_ofs)
+        .unwrap();
+    fhw.add_section(&mut synth, section_names::TEMPLATE, &custom_template)
+        .unwrap();
+    fhw.add_section(
+        &mut synth,
+        section_names::HANDLES,
+        &r.get_section_buffer(section_names::HANDLES, &info)
+            .unwrap(),
+    )
+    .unwrap();
+    fhw.add_section(
+        &mut synth,
+        section_names::CLASSES,
+        &r.get_section_buffer(section_names::CLASSES, &info)
+            .unwrap(),
+    )
+    .unwrap();
+    fhw.add_section(&mut synth, section_names::AUX_HEADER, &custom_aux)
+        .unwrap();
+    fhw.add_section(
+        &mut synth,
+        section_names::HEADER,
+        &r.get_section_buffer(section_names::HEADER, &info).unwrap(),
+    )
+    .unwrap();
+    fhw.write_file(&mut synth).unwrap();
+
+    let loaded = read(synth.into_inner());
+    let (out_bytes, report) = DwgWriter::write_to_vec_with_report(&loaded, &preserve).unwrap();
+    assert_eq!(report.encoded_count(), 0, "AC1021: {report}");
+    assert_eq!(report.dropped_count(), 0, "AC1021: {report}");
+
+    let mut out_r = DwgReader::from_stream(Cursor::new(&out_bytes));
+    let out_info = out_r.read_file_header().unwrap();
+    assert_eq!(
+        out_r
+            .get_section_buffer(section_names::APP_INFO_HISTORY, &out_info)
+            .unwrap(),
+        custom_app_info_history
+    );
+    assert!(!out_info
+        .section_descriptors
+        .iter()
+        .any(|s| s.name == section_names::FILE_DEP_LIST));
+    assert_eq!(
+        out_r
+            .get_section_buffer(section_names::SUMMARY_INFO, &out_info)
+            .unwrap(),
+        custom_summary
+    );
+    assert_eq!(
+        out_r
+            .get_section_buffer(section_names::PREVIEW, &out_info)
+            .unwrap(),
+        custom_preview
+    );
+    assert_eq!(
+        out_r
+            .get_section_buffer(section_names::REV_HISTORY, &out_info)
+            .unwrap(),
+        custom_rev_history
+    );
+    assert_eq!(
+        out_r
+            .get_section_buffer(section_names::TEMPLATE, &out_info)
+            .unwrap(),
+        custom_template
+    );
+    assert_eq!(
+        out_r
+            .get_section_buffer(section_names::AUX_HEADER, &out_info)
+            .unwrap(),
+        custom_aux
+    );
+    assert_eq!(
+        out_r
+            .get_section_buffer(section_names::OBJ_FREE_SPACE, &out_info)
+            .unwrap(),
+        custom_ofs
+    );
+    assert_ne!(
+        out_r
+            .get_section_buffer(section_names::APP_INFO, &out_info)
+            .unwrap(),
+        custom_app_info
+    );
+
+    // 2. When the source has security_type != 0 (password-protected/encrypted),
+    //    keep today's behaviour (no raw metadata passthrough: FileDepList is emitted
+    //    and AppInfoHistory is not passed through).
+    let mut enc_base = CadDocument::with_version(DxfVersion::AC1024);
+    line(&mut enc_base, 1.0);
+    let enc_raw = DwgWriter::write_to_vec(&enc_base).unwrap();
+    let mut er = DwgReader::from_stream(Cursor::new(&enc_raw));
+    let einfo = er.read_file_header().unwrap();
+    let mut enc_synth = Cursor::new(Vec::new());
+    let mut efhw = DwgFileHeaderWriterAC18::new(
+        DxfVersion::AC1024,
+        einfo.acad_maintenance_version,
+        &mut enc_synth,
+    )
+    .unwrap();
+    for s in &einfo.section_descriptors {
+        if s.name.is_empty() || s.name == section_names::FILE_DEP_LIST {
+            continue;
+        }
+        let data = if s.page_count == 0 {
+            vec![0u8; s.compressed_size as usize]
+        } else {
+            er.get_section_buffer(&s.name, &einfo).unwrap()
+        };
+        efhw.add_section(
+            &mut enc_synth,
+            &s.name,
+            &data,
+            s.encoding == 2,
+            (s.decompressed_size as usize).max(0x80),
+        )
+        .unwrap();
+    }
+    efhw.add_section(
+        &mut enc_synth,
+        section_names::APP_INFO_HISTORY,
+        b"ENC-HISTORY",
+        true,
+        0x7400,
+    )
+    .unwrap();
+    efhw.write_file(&mut enc_synth).unwrap();
+    let mut enc_bytes = enc_synth.into_inner();
+    // Mark security_type = 1 at offset 0x18..0x1C.
+    enc_bytes[0x18..0x1C].copy_from_slice(&1i32.to_le_bytes());
+
+    let enc_loaded = read(enc_bytes);
+    let enc_out = DwgWriter::write_to_vec_with_options(&enc_loaded, &preserve).unwrap();
+    let mut enc_out_r = DwgReader::from_stream(Cursor::new(&enc_out));
+    let enc_out_info = enc_out_r.read_file_header().unwrap();
+    assert!(
+        enc_out_info
+            .section_descriptors
+            .iter()
+            .any(|s| s.name == section_names::FILE_DEP_LIST),
+        "Encrypted source must keep today's behaviour (emit FileDepList)"
+    );
+    assert!(
+        !enc_out_info
+            .section_descriptors
+            .iter()
+            .any(|s| s.name == section_names::APP_INFO_HISTORY),
+        "Encrypted source must keep today's behaviour (no raw metadata passthrough)"
+    );
+}

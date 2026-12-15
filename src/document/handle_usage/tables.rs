@@ -295,6 +295,7 @@ pub(super) fn visit(d: &CadDocument, u: &mut HandleUsage) -> Result<()> {
         universal_update_date_julian: _,
         total_editing_time: _,
         user_elapsed_time: _,
+        raw_dwg_dates: _,
         fingerprint_guid: _,
         version_guid: _,
         menu_name: _,

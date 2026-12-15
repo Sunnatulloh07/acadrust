@@ -447,6 +447,18 @@ fn rs_encode_data_page_interleaved(data: &[u8], _encoding: u64) -> Vec<u8> {
 pub struct DwgFileHeaderWriterAC21 {
     /// DXF version being written.
     version: DxfVersion,
+    /// Maintenance release version at offset 0x0B (default 0x19).
+    maintenance_version: u8,
+    /// Format byte at offset 0x0C (default 0x03).
+    byte_0x0c: u8,
+    /// Writer application DWG version byte at offset 0x11 (default 0x1B).
+    app_dwg_version: u8,
+    /// Writer application maintenance release version at offset 0x12 (default 0x19).
+    app_maintenance_version: u8,
+    /// Compact DWG code-page index at offset 0x13..0x15 (default 30 = ANSI_1252).
+    code_page: u16,
+    /// Bytes at offsets 0x15..0x18 (default `[0, 0, 0]`).
+    bytes_0x15_0x17: [u8; 3],
     /// Section info records, keyed by section name.
     sections: Vec<AC21SectionInfo>,
     /// Page map: all pages written so far.
@@ -475,12 +487,32 @@ impl DwgFileHeaderWriterAC21 {
 
         Ok(Self {
             version,
+            maintenance_version: 0x19,
+            byte_0x0c: 0x03,
+            app_dwg_version: 0x1B,
+            app_maintenance_version: 0x19,
+            code_page: 30,
+            bytes_0x15_0x17: [0u8; 3],
             sections: Vec::new(),
             page_records: Vec::new(),
             crc_seed: 0,
             next_page_id: 1,
             skip_lz77: false,
         })
+    }
+
+    /// Set the compact DWG code-page index written at file-header offset 0x13.
+    pub fn set_code_page(&mut self, code_page: u16) {
+        self.code_page = code_page;
+    }
+
+    /// Preserve source writer-identity bytes (0x0B, 0x0C, 0x11, 0x12, 0x15..0x17).
+    pub(crate) fn set_header_identity(&mut self, id: crate::document::DwgFileHeaderIdentity) {
+        self.maintenance_version = id.maintenance_version;
+        self.byte_0x0c = id.byte_0x0c;
+        self.app_dwg_version = id.app_dwg_version;
+        self.app_maintenance_version = id.app_maintenance_version;
+        self.bytes_0x15_0x17 = id.bytes_0x15_0x17.unwrap_or([0u8; 3]);
     }
 
     /// Get the file offset where the AcDbObjects section starts.
@@ -501,16 +533,33 @@ impl DwgFileHeaderWriterAC21 {
         name: &str,
         data: &[u8],
     ) -> Result<(), DxfError> {
-        let perf = std::env::var_os("PERF").is_some();
-        let started = web_time::Instant::now();
         let hash_code = ac21_section_info::hash_code(name)
             .ok_or_else(|| DxfError::InvalidFormat(format!("Unknown AC21 section: {}", name)))?;
         let encoding = ac21_section_info::encoding(name).unwrap_or(1);
+        let max_page_size = ac21_section_info::page_size(name).unwrap_or(0xF800);
+        self.add_section_with_meta(output, name, data, hash_code, encoding, max_page_size)
+    }
+
+    /// Add a section with explicit AC21 section-map metadata (used when
+    /// passing through optional sections captured from a source file).
+    pub(crate) fn add_section_with_meta<W: Write + Seek>(
+        &mut self,
+        output: &mut W,
+        name: &str,
+        data: &[u8],
+        hash_code: u32,
+        encoding: u64,
+        mut max_page_size: u64,
+    ) -> Result<(), DxfError> {
+        let perf = std::env::var_os("PERF").is_some();
+        let started = web_time::Instant::now();
         // We don't implement XOR obfuscation (encryption=2), so always
         // store encryption=0 in the section map.  ACAD will read the
         // data without attempting to decrypt, which is correct.
         let encryption: u64 = 0;
-        let mut max_page_size = ac21_section_info::page_size(name).unwrap_or(0xF800);
+        if max_page_size == 0 {
+            max_page_size = 0xF800;
+        }
         if name == names::PREVIEW {
             // Preview image offsets address contiguous bytes in the file.
             // Splitting it would insert RS parity in the middle of the image.
@@ -1255,10 +1304,10 @@ impl DwgFileHeaderWriterAC21 {
             cursor.write_all(&[0u8; 5])?;
 
             // 0x0B: Maintenance release version (0x19 matches ACAD 2007)
-            cursor.write_all(&[0x19u8])?;
+            cursor.write_all(&[self.maintenance_version])?;
 
             // 0x0C: Byte 0x03 (constant, matches AC18 and ACAD reference files)
-            cursor.write_all(&[0x03u8])?;
+            cursor.write_all(&[self.byte_0x0c])?;
 
             // 0x0D: Preview address (4 bytes)
             // Find Preview section page offset
@@ -1266,16 +1315,16 @@ impl DwgFileHeaderWriterAC21 {
             cursor.write_u32::<LittleEndian>(preview_addr)?;
 
             // 0x11: DWG version byte (writer application version)
-            cursor.write_all(&[0x1Bu8])?;
+            cursor.write_all(&[self.app_dwg_version])?;
 
             // 0x12: Maintenance release version (app)
-            cursor.write_all(&[0x19u8])?;
+            cursor.write_all(&[self.app_maintenance_version])?;
 
             // 0x13: Codepage (2 bytes)
-            cursor.write_u16::<LittleEndian>(30)?; // ANSI_1252
+            cursor.write_u16::<LittleEndian>(self.code_page)?;
 
-            // 0x15: 3 zero bytes
-            cursor.write_all(&[0u8; 3])?;
+            // 0x15: 3 identity/reserved bytes
+            cursor.write_all(&self.bytes_0x15_0x17)?;
 
             // 0x18: SecurityType (4 bytes)
             cursor.write_i32::<LittleEndian>(0)?;

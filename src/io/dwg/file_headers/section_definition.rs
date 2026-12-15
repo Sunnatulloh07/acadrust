@@ -12,6 +12,7 @@ pub mod names {
     pub const ACDB_OBJECTS: &str = "AcDb:AcDbObjects";
     pub const ACDS_PROTOTYPE: &str = "AcDb:AcDsPrototype_1b";
     pub const APP_INFO: &str = "AcDb:AppInfo";
+    pub const APP_INFO_HISTORY: &str = "AcDb:AppInfoHistory";
     pub const AUX_HEADER: &str = "AcDb:AuxHeader";
     pub const HEADER: &str = "AcDb:Header";
     pub const CLASSES: &str = "AcDb:Classes";
@@ -116,6 +117,7 @@ pub mod ac21_section_info {
             names::SUMMARY_INFO => Some(0x717A060F),
             names::PREVIEW => Some(0x40AA0473),
             names::APP_INFO => Some(0x3FA0043E),
+            names::APP_INFO_HISTORY => Some(0x96DE0737),
             names::FILE_DEP_LIST => Some(0x6C4205CA),
             names::SECURITY => Some(0x4A0204EA),
             names::VBA_PROJECT => Some(0x586E0544),
@@ -140,6 +142,7 @@ pub mod ac21_section_info {
             names::SUMMARY_INFO => Some(0x80),
             names::PREVIEW => Some(0x400),
             names::APP_INFO => Some(0x300),
+            names::APP_INFO_HISTORY => Some(0x300),
             names::FILE_DEP_LIST => Some(0x100),
             names::SECURITY => Some(0xF800),
             // VBAProject has variable page size — caller must supply it
@@ -170,6 +173,7 @@ pub mod ac21_section_info {
             names::SUMMARY_INFO
             | names::PREVIEW
             | names::APP_INFO
+            | names::APP_INFO_HISTORY
             | names::FILE_DEP_LIST
             | names::SECURITY
             | names::VBA_PROJECT => Some(1),
@@ -207,6 +211,7 @@ pub mod ac21_section_info {
             | names::SUMMARY_INFO
             | names::PREVIEW
             | names::APP_INFO
+            | names::APP_INFO_HISTORY
             | names::SECURITY => Some(0),
 
             _ => None,
@@ -242,6 +247,7 @@ pub mod ac21_section_info {
         names::FILE_DEP_LIST,
         names::VBA_PROJECT,
         names::APP_INFO,
+        names::APP_INFO_HISTORY,
         names::PREVIEW,
         names::SUMMARY_INFO,
         names::REV_HISTORY,

@@ -137,12 +137,12 @@ impl DwgWriter {
             return Ok(DwgWriteReport::default());
         }
         let mut prepared = crate::io::loft_parameters::prepared(document);
-        prepare_surface_classes(&mut prepared);
-        prepare_map_image_class(&mut prepared);
         prepare_unique_seqends(&mut prepared);
         prepare_database_references(&mut prepared);
         prepare_table_keys(&mut prepared);
         let keep = preserved_handles(&prepared, options.preserve_unchanged_records);
+        prepare_surface_classes_except(&mut prepared, &keep);
+        prepare_map_image_class_except(&mut prepared, &keep);
         prepare_active_viewport_elevation_except(&mut prepared, &keep);
         prepare_roundtrip_records_except(&mut prepared, &keep);
         solid_history::fold_except(&mut prepared, &keep);
@@ -159,6 +159,8 @@ impl DwgWriter {
         let started = web_time::Instant::now();
         validate_version(document.version)?;
         let version = document.version;
+        let preserve_same_version =
+            options.preserve_unchanged_records && document.dwg_source_version == Some(version);
 
         // Programmatically added table entries may carry NULL handles
         // (Layer::new + layers.add never assigns one). DWG table records
@@ -170,7 +172,7 @@ impl DwgWriter {
         let mut owned;
         let document: &CadDocument = if document.has_null_table_entries()
             || document.version < DxfVersion::AC1027
-            || has_missing_classes(document)
+            || has_missing_classes_except(document, &keep, preserve_same_version)
         {
             owned = document.clone();
             if owned.has_null_table_entries() {
@@ -189,7 +191,7 @@ impl DwgWriter {
             // AcDbBlockRepresentationData, a drawing variable) need their
             // class whatever the version; the verbatim table only gains
             // entries at its end, so the numbers it carries stay valid.
-            add_missing_classes(&mut owned);
+            add_missing_classes_except(&mut owned, &keep, preserve_same_version);
             if owned.version < DxfVersion::AC1027 {
                 prepare_legacy_document_except(&mut owned, &keep);
                 crate::objects::store_table_style_roundtrip_except(&mut owned, &keep);
@@ -1137,10 +1139,20 @@ pub(crate) fn prepare_database_references(document: &mut std::borrow::Cow<'_, Ca
 /// Append only missing classes on the output copy, retaining existing class
 /// order, numbers, and metadata for every other object in the drawing.
 fn prepare_surface_classes(document: &mut std::borrow::Cow<'_, CadDocument>) {
+    prepare_surface_classes_except(document, &std::collections::HashSet::new());
+}
+
+fn prepare_surface_classes_except(
+    document: &mut std::borrow::Cow<'_, CadDocument>,
+    keep: &std::collections::HashSet<u64>,
+) {
     use crate::entities::{EntityType, SurfaceKind};
 
     let mut missing = Vec::new();
     for entity in document.entities() {
+        if keep.contains(&entity.common().handle.value()) {
+            continue;
+        }
         let EntityType::Surface(surface) = entity else {
             continue;
         };
@@ -1175,16 +1187,24 @@ fn prepare_surface_classes(document: &mut std::borrow::Cow<'_, CadDocument>) {
 /// so on the output copy of a drawing that holds such an object the class says
 /// object, or the record is read as an entity and the map is lost.
 fn prepare_map_image_class(document: &mut std::borrow::Cow<'_, CadDocument>) {
+    prepare_map_image_class_except(document, &std::collections::HashSet::new());
+}
+
+fn prepare_map_image_class_except(
+    document: &mut std::borrow::Cow<'_, CadDocument>,
+    keep: &std::collections::HashSet<u64>,
+) {
     use crate::objects::{ClassObject, ClassObjectData, ObjectType};
 
-    if !document.objects.values().any(|object| {
-        matches!(
-            object,
-            ObjectType::ClassObject(ClassObject {
-                data: ClassObjectData::GeoMapImage(_),
-                ..
-            })
-        )
+    if !document.objects.iter().any(|(handle, object)| {
+        !keep.contains(&handle.value())
+            && matches!(
+                object,
+                ObjectType::ClassObject(ClassObject {
+                    data: ClassObjectData::GeoMapImage(_),
+                    ..
+                })
+            )
     }) {
         return;
     }
@@ -1726,8 +1746,13 @@ fn proxy_classes(document: &CadDocument) -> Vec<(ProxyRecord, crate::classes::Dx
 }
 
 /// Default declarations for the classes of entities and objects that the
-/// table lacks, one per class, in first-use order.
-fn missing_classes<'a>(document: &'a CadDocument) -> Vec<crate::classes::DxfClass> {
+/// table lacks, one per class, in first-use order. Records in `keep` are
+/// copied verbatim from the source file and already carry valid type codes.
+fn missing_classes_except<'a>(
+    document: &'a CadDocument,
+    keep: &std::collections::HashSet<u64>,
+    preserve_same_version: bool,
+) -> Vec<crate::classes::DxfClass> {
     use std::borrow::Cow;
 
     let defaults = crate::classes::default_classes();
@@ -1765,6 +1790,20 @@ fn missing_classes<'a>(document: &'a CadDocument) -> Vec<crate::classes::DxfClas
         }
     };
     for entity in document.entities() {
+        if keep.contains(&entity.common().handle.value()) {
+            continue;
+        }
+        // MLINE (47) and OLE2FRAME (74) use fixed DWG type codes rather than
+        // class numbers, so same-version preserve mode must not append their
+        // declarations when the source class table omitted them.
+        if preserve_same_version
+            && matches!(
+                entity,
+                crate::entities::EntityType::MLine(_) | crate::entities::EntityType::Ole2Frame(_)
+            )
+        {
+            continue;
+        }
         let own = match entity {
             crate::entities::EntityType::Extended(extended) => match &extended.data {
                 crate::entities::ExtendedEntityData::RegisteredClass(data) => Some(
@@ -1776,7 +1815,10 @@ fn missing_classes<'a>(document: &'a CadDocument) -> Vec<crate::classes::DxfClas
         };
         check(&[Cow::Borrowed(entity_class_name(entity))], own);
     }
-    for (_, object) in objects_in_handle_order(document) {
+    for (handle, object) in objects_in_handle_order(document) {
+        if keep.contains(&handle.value()) {
+            continue;
+        }
         let own = match object {
             crate::objects::ObjectType::RegisteredClass(data) => Some(
                 crate::classes::DxfClass::new(&data.dxf_name, &data.cpp_class_name),
@@ -1793,8 +1835,12 @@ fn missing_classes<'a>(document: &'a CadDocument) -> Vec<crate::classes::DxfClas
 
 /// True when an entity or object the defaults can declare has no class in
 /// the table.
-fn has_missing_classes(document: &CadDocument) -> bool {
-    !missing_classes(document).is_empty()
+fn has_missing_classes_except(
+    document: &CadDocument,
+    keep: &std::collections::HashSet<u64>,
+    preserve_same_version: bool,
+) -> bool {
+    !missing_classes_except(document, keep, preserve_same_version).is_empty()
 }
 
 /// Declare the class of every entity and object whose source file never used
@@ -1804,8 +1850,12 @@ fn has_missing_classes(document: &CadDocument) -> bool {
 /// evaluated dynamic block reference then loses its link to the definition,
 /// and a MULTILEADER or WIPEOUT drawn into a file that never held one makes
 /// AutoCAD refuse to open the drawing.
-fn add_missing_classes(document: &mut CadDocument) {
-    for mut class in missing_classes(document) {
+fn add_missing_classes_except(
+    document: &mut CadDocument,
+    keep: &std::collections::HashSet<u64>,
+    preserve_same_version: bool,
+) {
+    for mut class in missing_classes_except(document, keep, preserve_same_version) {
         class.class_number = 0;
         document.classes.add_or_update(class);
     }
@@ -1998,6 +2048,62 @@ fn reconciled_classes(
             class
         })
         .collect()
+}
+
+fn reconciled_classes_for_save(
+    document: &CadDocument,
+    instance_counts: &std::collections::HashMap<i16, i32>,
+    counts_complete: bool,
+    preserve_same_version: bool,
+    nothing_changed: bool,
+) -> Vec<crate::classes::DxfClass> {
+    if !preserve_same_version {
+        return reconciled_classes(document, instance_counts, counts_complete);
+    }
+    if nothing_changed {
+        return document.classes.iter().cloned().collect();
+    }
+    let source_count = document
+        .source_class_count
+        .unwrap_or(document.classes.len());
+    document
+        .classes
+        .iter()
+        .enumerate()
+        .map(|(index, class)| {
+            let mut class = class.clone();
+            if index < source_count {
+                if let Some(&count) = instance_counts.get(&class.class_number) {
+                    class.instance_count = count;
+                }
+            } else if let Some(&count) = instance_counts.get(&class.class_number) {
+                class.instance_count = count;
+                class.was_zombie = false;
+            } else if counts_complete {
+                class.instance_count = 0;
+            }
+            class
+        })
+        .collect()
+}
+
+fn raw_metadata_for_save<'a>(
+    document: &'a CadDocument,
+    version: DxfVersion,
+    preserve_unchanged_records: bool,
+) -> Option<&'a crate::document::RawDwgMetadataSections> {
+    if preserve_unchanged_records && document.dwg_source_version == Some(version) {
+        document.raw_dwg_metadata_sections.as_deref()
+    } else {
+        None
+    }
+}
+
+fn is_unchanged_save(preserve_same_version: bool, report: &DwgWriteReport) -> bool {
+    preserve_same_version
+        && report.encoded_count() == 0
+        && report.dropped_count() == 0
+        && report.verbatim_count() > 0
 }
 
 fn acds_data<'a>(
@@ -2458,15 +2564,30 @@ fn write_ac15<W: Write + Seek>(
     version: DxfVersion,
     preserve_unchanged_records: bool,
 ) -> Result<DwgWriteReport> {
+    let preserve_same_version =
+        preserve_unchanged_records && document.dwg_source_version == Some(version);
+    let raw_meta = raw_metadata_for_save(document, version, preserve_unchanged_records);
     let mut fhw = DwgFileHeaderWriterAC15::new(version);
-    // New documents do not carry source maintenance metadata. AC15 files use
-    // the established R2000-era default rather than zero, which strict
-    // readers reject in the file header.
-    fhw.set_maintenance_version(if document.maintenance_version == 0 {
-        15
+    let (maint, aux_maint) = if let Some(id) = preserve_same_version
+        .then_some(document.dwg_header_identity)
+        .flatten()
+    {
+        fhw.set_header_identity(id);
+        (id.maintenance_version, i16::from(id.maintenance_version))
     } else {
-        document.maintenance_version
-    });
+        // New documents do not carry source maintenance metadata. AC15 files use
+        // the established R2000-era default rather than zero, which strict
+        // readers reject in the file header.
+        fhw.set_maintenance_version(if document.maintenance_version == 0 {
+            15
+        } else {
+            document.maintenance_version
+        });
+        (
+            document.maintenance_version,
+            aux_header_writer::dwg_maintenance_version(version),
+        )
+    };
     fhw.set_code_page(crate::io::dxf::code_page::dwg_code_page_index(
         &document.header.code_page,
     ));
@@ -2492,12 +2613,12 @@ fn write_ac15<W: Write + Seek>(
             handle_map_u32.len(),
         );
     }
+    let nothing_changed = is_unchanged_save(preserve_same_version, &report);
 
     // ── Phase 2: Prepare header (sync handles + correct HANDSEED) ──
     let corrected_header = prepare_header(document, &handle_map_u32, &extents);
 
     // ── Section: Header (uses synced + corrected header) ──
-    let maint = document.maintenance_version;
     let header_encoding = crate::io::dxf::code_page::encoding_from_dwg_code_page(
         crate::io::dxf::code_page::dwg_code_page_index(&document.header.code_page),
     );
@@ -2510,7 +2631,13 @@ fn write_ac15<W: Write + Seek>(
     fhw.add_section(section_names::HEADER, header_data);
 
     // ── Section: Classes ──
-    let classes = reconciled_classes(document, &class_instance_counts, class_counts_complete);
+    let classes = reconciled_classes_for_save(
+        document,
+        &class_instance_counts,
+        class_counts_complete,
+        preserve_same_version,
+        nothing_changed,
+    );
     let classes_data =
         classes_writer::write_classes_with_encoding(version, &classes, maint, header_encoding);
     fhw.add_section(section_names::CLASSES, classes_data);
@@ -2519,15 +2646,41 @@ fn write_ac15<W: Write + Seek>(
     fhw.add_section(section_names::ACDB_OBJECTS, obj_data);
 
     // ── Section: ObjFreeSpace ──
-    let obj_free_space = build_obj_free_space(version, document, handle_map_u32.len());
+    let obj_free_space = if nothing_changed {
+        raw_meta
+            .and_then(|m| m.obj_free_space.clone())
+            .unwrap_or_else(|| build_obj_free_space(version, document, handle_map_u32.len()))
+    } else {
+        build_obj_free_space(version, document, handle_map_u32.len())
+    };
     fhw.add_section(section_names::OBJ_FREE_SPACE, obj_free_space);
 
     // ── Section: Template ──
-    let template = build_template(&[], document.header.measurement)?;
+    let template = match raw_meta
+        .filter(|m| m.captured_measurement == document.header.measurement)
+        .and_then(|m| m.template.as_ref())
+    {
+        Some(raw) => raw.clone(),
+        None => build_template(&[], document.header.measurement)?,
+    };
     fhw.add_section(section_names::TEMPLATE, template);
 
     // ── Section: AuxHeader (uses corrected HANDSEED) ──
-    let aux_data = aux_header_writer::write_aux_header(version, &corrected_header);
+    let aux_data = if nothing_changed {
+        raw_meta.and_then(|m| m.aux_header.clone()).unwrap_or_else(|| {
+            aux_header_writer::write_aux_header_with_maintenance(
+                version,
+                &corrected_header,
+                aux_maint,
+            )
+        })
+    } else {
+        aux_header_writer::write_aux_header_with_maintenance(
+            version,
+            &corrected_header,
+            aux_maint,
+        )
+    };
     fhw.add_section(section_names::AUX_HEADER, aux_data);
 
     // ── Section: Handles (must be last — needs objects offset) ──
@@ -2541,8 +2694,15 @@ fn write_ac15<W: Write + Seek>(
     // Preview is the last section, so its file offset is known now; the
     // container's image `start` fields are absolute file offsets relative to it.
     let preview_base = fhw.pending_section_offset() as u64;
-    let preview_data =
-        crate::io::dwg::preview::build_preview(document.preview.as_ref(), preview_base);
+    let preview_data = match raw_meta
+        .filter(|m| m.captured_preview == document.preview)
+        .and_then(|m| m.preview.as_ref())
+    {
+        Some((raw, old_base)) => {
+            crate::io::dwg::preview::rebase_preview_offsets(raw, *old_base, preview_base)
+        }
+        None => crate::io::dwg::preview::build_preview(document.preview.as_ref(), preview_base),
+    };
     fhw.add_section(section_names::PREVIEW, preview_data);
 
     // ── Write final file ──
@@ -2561,17 +2721,31 @@ fn write_ac18<W: Write + Seek>(
     version: DxfVersion,
     preserve_unchanged_records: bool,
 ) -> Result<DwgWriteReport> {
+    let preserve_same_version =
+        preserve_unchanged_records && document.dwg_source_version == Some(version);
+    let raw_meta = raw_metadata_for_save(document, version, preserve_unchanged_records);
+    let source_id = preserve_same_version
+        .then_some(document.dwg_header_identity)
+        .flatten();
     // The maintenance-release version must match the value the AuxHeader
     // writes AND the file-header metadata byte, because readers gate the
     // R2010+ per-section "extra RL" (which locates the header/classes string
     // stream) on `maintenance_version > 3`. A fresh document defaults to 0,
     // which for R2013 (AC1027) omits that RL and makes the header string
     // stream unreadable in ACAD/TrueView. Use the canonical per-version
-    // value so R2013 files are always well-formed.
-    let maint = aux_header_writer::dwg_maintenance_version(version) as u8;
+    // value unless preserving a same-version source file's identity bytes.
+    let (maint, aux_maint) = if let Some(id) = source_id {
+        (id.maintenance_version, i16::from(id.maintenance_version))
+    } else {
+        let default_maint = aux_header_writer::dwg_maintenance_version(version);
+        (default_maint as u8, default_maint)
+    };
 
     // AC18 writer reserves 0x100 bytes at file start for metadata
     let mut fhw = DwgFileHeaderWriterAC18::new(version, maint, output)?;
+    if let Some(id) = source_id {
+        fhw.set_header_identity(id);
+    }
     fhw.set_code_page(crate::io::dxf::code_page::dwg_code_page_index(
         &document.header.code_page,
     ));
@@ -2602,6 +2776,7 @@ fn write_ac18<W: Write + Seek>(
             handle_map_u32.len(),
         );
     }
+    let nothing_changed = is_unchanged_save(preserve_same_version, &report);
 
     // ── Phase 2: Prepare header (sync handles + correct HANDSEED) ──
     let corrected_header = prepare_header(document, &handle_map_u32, &extents);
@@ -2619,7 +2794,13 @@ fn write_ac18<W: Write + Seek>(
     fhw.add_section(output, section_names::HEADER, &header_data, true, PAGE_SIZE)?;
 
     // ── Section: Classes ──
-    let classes = reconciled_classes(document, &class_instance_counts, class_counts_complete);
+    let classes = reconciled_classes_for_save(
+        document,
+        &class_instance_counts,
+        class_counts_complete,
+        preserve_same_version,
+        nothing_changed,
+    );
     let classes_data =
         classes_writer::write_classes_with_encoding(version, &classes, maint, header_encoding);
     fhw.add_section(
@@ -2631,8 +2812,13 @@ fn write_ac18<W: Write + Seek>(
     )?;
 
     // ── Section: SummaryInfo ──
-    let summary_data =
-        build_summary_info(version, &document.summary_info, summary_encoding(document));
+    let summary_data = match raw_meta
+        .filter(|m| m.captured_summary_info == document.summary_info)
+        .and_then(|m| m.summary_info.as_ref())
+    {
+        Some(raw) => raw.clone(),
+        None => build_summary_info(version, &document.summary_info, summary_encoding(document)),
+    };
     fhw.add_section(
         output,
         section_names::SUMMARY_INFO,
@@ -2650,8 +2836,15 @@ fn write_ac18<W: Write + Seek>(
     // `page + 0x20`, which is where the container lands.
     let cur = output.seek(std::io::SeekFrom::Current(0))? as u64;
     let preview_base = (cur + cur % 0x20) + 0x20;
-    let preview_data =
-        crate::io::dwg::preview::build_preview(document.preview.as_ref(), preview_base);
+    let preview_data = match raw_meta
+        .filter(|m| m.captured_preview == document.preview)
+        .and_then(|m| m.preview.as_ref())
+    {
+        Some((raw, old_base)) => {
+            crate::io::dwg::preview::rebase_preview_offsets(raw, *old_base, preview_base)
+        }
+        None => crate::io::dwg::preview::build_preview(document.preview.as_ref(), preview_base),
+    };
     // Keep the whole preview in one contiguous page (a split would scatter the
     // container across page headers): a decompressed size ≥ its length, rounded
     // up to a 0x20 multiple so the uncompressed page needs no compression pad.
@@ -2665,6 +2858,7 @@ fn write_ac18<W: Write + Seek>(
     )?;
 
     // ── Section: AppInfo ──
+    // Always generated by us; never copied from the source file.
     let app_info_data = app_info_writer::write_app_info(version);
     fhw.add_section(
         output,
@@ -2675,18 +2869,54 @@ fn write_ac18<W: Write + Seek>(
         app_info_data.len().max(1).next_multiple_of(SMALL_PAGE),
     )?;
 
+    // ── Section: AppInfoHistory (verbatim passthrough when source had one) ──
+    if let Some((raw, meta)) = raw_meta.and_then(|m| m.app_info_history.as_ref()) {
+        let compressed = meta.encoding == 2;
+        let page_size = if compressed {
+            PAGE_SIZE
+        } else {
+            (meta.max_page_size as usize)
+                .max(raw.len().max(1))
+                .next_multiple_of(0x20)
+        };
+        fhw.add_section(
+            output,
+            section_names::APP_INFO_HISTORY,
+            raw,
+            compressed,
+            page_size,
+        )?;
+    }
+
     // ── Section: FileDepList ──
-    let file_dep_data = build_file_dep_list(document)?;
-    fhw.add_section(
-        output,
-        section_names::FILE_DEP_LIST,
-        &file_dep_data,
-        false,
-        SMALL_PAGE,
-    )?;
+    let emit_file_dep = match raw_meta {
+        Some(meta) if !meta.has_file_dep_list && document.file_dependencies.is_empty() => None,
+        Some(meta)
+            if meta.has_file_dep_list
+                && document.file_dependencies == meta.captured_file_dependencies =>
+        {
+            match &meta.file_dep_list {
+                Some(raw) => Some(raw.clone()),
+                None => Some(build_file_dep_list(document)?),
+            }
+        }
+        _ => Some(build_file_dep_list(document)?),
+    };
+    if let Some(file_dep_data) = emit_file_dep {
+        fhw.add_section(
+            output,
+            section_names::FILE_DEP_LIST,
+            &file_dep_data,
+            false,
+            SMALL_PAGE,
+        )?;
+    }
 
     // ── Section: RevHistory ──
-    let rev_history_data = build_rev_history();
+    let rev_history_data = match raw_meta.and_then(|m| m.rev_history.as_ref()) {
+        Some(raw) => raw.clone(),
+        None => build_rev_history(),
+    };
     fhw.add_section(
         output,
         section_names::REV_HISTORY,
@@ -2696,7 +2926,21 @@ fn write_ac18<W: Write + Seek>(
     )?;
 
     // ── Section: AuxHeader (uses corrected HANDSEED) ──
-    let aux_data = aux_header_writer::write_aux_header(version, &corrected_header);
+    let aux_data = if nothing_changed {
+        raw_meta.and_then(|m| m.aux_header.clone()).unwrap_or_else(|| {
+            aux_header_writer::write_aux_header_with_maintenance(
+                version,
+                &corrected_header,
+                aux_maint,
+            )
+        })
+    } else {
+        aux_header_writer::write_aux_header_with_maintenance(
+            version,
+            &corrected_header,
+            aux_maint,
+        )
+    };
     fhw.add_section(
         output,
         section_names::AUX_HEADER,
@@ -2729,7 +2973,13 @@ fn write_ac18<W: Write + Seek>(
     }
 
     // ── Section: ObjFreeSpace ──
-    let obj_free_space = build_obj_free_space(version, document, handle_map_u32.len());
+    let obj_free_space = if nothing_changed {
+        raw_meta
+            .and_then(|m| m.obj_free_space.clone())
+            .unwrap_or_else(|| build_obj_free_space(version, document, handle_map_u32.len()))
+    } else {
+        build_obj_free_space(version, document, handle_map_u32.len())
+    };
     fhw.add_section(
         output,
         section_names::OBJ_FREE_SPACE,
@@ -2739,7 +2989,13 @@ fn write_ac18<W: Write + Seek>(
     )?;
 
     // ── Section: Template ──
-    let template = build_template(&[], document.header.measurement)?;
+    let template = match raw_meta
+        .filter(|m| m.captured_measurement == document.header.measurement)
+        .and_then(|m| m.template.as_ref())
+    {
+        Some(raw) => raw.clone(),
+        None => build_template(&[], document.header.measurement)?,
+    };
     fhw.add_section(output, section_names::TEMPLATE, &template, true, PAGE_SIZE)?;
 
     // ── Section: Handles (last — needs objects data) ──
@@ -2781,9 +3037,28 @@ fn write_ac21_impl<W: Write + Seek>(
     skip_lz77: bool,
     preserve_unchanged_records: bool,
 ) -> Result<DwgWriteReport> {
+    let preserve_same_version =
+        preserve_unchanged_records && document.dwg_source_version == Some(version);
+    let raw_meta = raw_metadata_for_save(document, version, preserve_unchanged_records);
+
     // AC21 writer reserves 0x480 bytes at file start (0x80 metadata + 0x400 file header)
     let mut fhw = DwgFileHeaderWriterAC21::new(version, output)?;
     fhw.skip_lz77 = skip_lz77;
+    fhw.set_code_page(crate::io::dxf::code_page::dwg_code_page_index(
+        &document.header.code_page,
+    ));
+    let (maint, aux_maint) = if let Some(id) = preserve_same_version
+        .then_some(document.dwg_header_identity)
+        .flatten()
+    {
+        fhw.set_header_identity(id);
+        (id.maintenance_version, i16::from(id.maintenance_version))
+    } else {
+        (
+            document.maintenance_version,
+            aux_header_writer::dwg_maintenance_version(version),
+        )
+    };
 
     // ── Phase 1: Compute objects FIRST to get handle map ──
     let objects_started = web_time::Instant::now();
@@ -2806,6 +3081,7 @@ fn write_ac21_impl<W: Write + Seek>(
             handle_map_u32.len(),
         );
     }
+    let nothing_changed = is_unchanged_save(preserve_same_version, &report);
 
     // ── Phase 2: Prepare header (sync handles + correct HANDSEED) ──
     let corrected_header = prepare_header(document, &handle_map_u32, &extents);
@@ -2815,8 +3091,13 @@ fn write_ac21_impl<W: Write + Seek>(
     // from ac21_section_info, so no page_size or compressed flag needed.
 
     // SummaryInfo
-    let summary_data =
-        build_summary_info(version, &document.summary_info, summary_encoding(document));
+    let summary_data = match raw_meta
+        .filter(|m| m.captured_summary_info == document.summary_info)
+        .and_then(|m| m.summary_info.as_ref())
+    {
+        Some(raw) => raw.clone(),
+        None => build_summary_info(version, &document.summary_info, summary_encoding(document)),
+    };
     fhw.add_section(output, section_names::SUMMARY_INFO, &summary_data)?;
 
     // Preview
@@ -2824,20 +3105,71 @@ fn write_ac21_impl<W: Write + Seek>(
     // stays in one page, so its image offsets address the data at this position.
     // Compute them before encoding, since the page CRC covers the final bytes.
     let preview_base = output.seek(std::io::SeekFrom::Current(0))? as u64;
-    let preview_data =
-        crate::io::dwg::preview::build_preview(document.preview.as_ref(), preview_base);
+    let preview_data = match raw_meta
+        .filter(|m| m.captured_preview == document.preview)
+        .and_then(|m| m.preview.as_ref())
+    {
+        Some((raw, old_base)) => {
+            crate::io::dwg::preview::rebase_preview_offsets(raw, *old_base, preview_base)
+        }
+        None => crate::io::dwg::preview::build_preview(document.preview.as_ref(), preview_base),
+    };
     fhw.add_section(output, section_names::PREVIEW, &preview_data)?;
 
-    // AppInfo
+    // AppInfo — always generated by us; never copied from the source file.
     let app_info_data = app_info_writer::write_app_info(version);
     fhw.add_section(output, section_names::APP_INFO, &app_info_data)?;
 
+    // AppInfoHistory (verbatim passthrough when source had one)
+    if let Some((raw, meta)) = raw_meta.and_then(|m| m.app_info_history.as_ref()) {
+        let hash_code = if meta.hash_code != 0 {
+            meta.hash_code as u32
+        } else {
+            0x96DE0737
+        };
+        let encoding = if matches!(meta.encoding, 1 | 4) {
+            meta.encoding
+        } else {
+            1
+        };
+        let max_page_size = if meta.max_page_size != 0 {
+            meta.max_page_size
+        } else {
+            0x300
+        };
+        fhw.add_section_with_meta(
+            output,
+            section_names::APP_INFO_HISTORY,
+            raw,
+            hash_code,
+            encoding,
+            max_page_size,
+        )?;
+    }
+
     // FileDepList
-    let file_dep_data = build_file_dep_list(document)?;
-    fhw.add_section(output, section_names::FILE_DEP_LIST, &file_dep_data)?;
+    let emit_file_dep = match raw_meta {
+        Some(meta) if !meta.has_file_dep_list && document.file_dependencies.is_empty() => None,
+        Some(meta)
+            if meta.has_file_dep_list
+                && document.file_dependencies == meta.captured_file_dependencies =>
+        {
+            match &meta.file_dep_list {
+                Some(raw) => Some(raw.clone()),
+                None => Some(build_file_dep_list(document)?),
+            }
+        }
+        _ => Some(build_file_dep_list(document)?),
+    };
+    if let Some(file_dep_data) = emit_file_dep {
+        fhw.add_section(output, section_names::FILE_DEP_LIST, &file_dep_data)?;
+    }
 
     // RevHistory
-    let rev_history_data = build_rev_history();
+    let rev_history_data = match raw_meta.and_then(|m| m.rev_history.as_ref()) {
+        Some(raw) => raw.clone(),
+        None => build_rev_history(),
+    };
     fhw.add_section(output, section_names::REV_HISTORY, &rev_history_data)?;
 
     // AcDbObjects (pre-computed)
@@ -2852,11 +3184,23 @@ fn write_ac21_impl<W: Write + Seek>(
     }
 
     // ObjFreeSpace
-    let obj_free_space = build_obj_free_space(version, document, handle_map_u32.len());
+    let obj_free_space = if nothing_changed {
+        raw_meta
+            .and_then(|m| m.obj_free_space.clone())
+            .unwrap_or_else(|| build_obj_free_space(version, document, handle_map_u32.len()))
+    } else {
+        build_obj_free_space(version, document, handle_map_u32.len())
+    };
     fhw.add_section(output, section_names::OBJ_FREE_SPACE, &obj_free_space)?;
 
     // Template
-    let template = build_template(&[], document.header.measurement)?;
+    let template = match raw_meta
+        .filter(|m| m.captured_measurement == document.header.measurement)
+        .and_then(|m| m.template.as_ref())
+    {
+        Some(raw) => raw.clone(),
+        None => build_template(&[], document.header.measurement)?,
+    };
     fhw.add_section(output, section_names::TEMPLATE, &template)?;
 
     // Handles (needs objects data for offsets)
@@ -2867,8 +3211,13 @@ fn write_ac21_impl<W: Write + Seek>(
     fhw.add_section(output, section_names::HANDLES, &handles_data)?;
 
     // Classes
-    let classes = reconciled_classes(document, &class_instance_counts, class_counts_complete);
-    let maint = document.maintenance_version;
+    let classes = reconciled_classes_for_save(
+        document,
+        &class_instance_counts,
+        class_counts_complete,
+        preserve_same_version,
+        nothing_changed,
+    );
     let header_encoding = crate::io::dxf::code_page::encoding_from_dwg_code_page(
         crate::io::dxf::code_page::dwg_code_page_index(&document.header.code_page),
     );
@@ -2877,7 +3226,21 @@ fn write_ac21_impl<W: Write + Seek>(
     fhw.add_section(output, section_names::CLASSES, &classes_data)?;
 
     // AuxHeader (uses corrected HANDSEED)
-    let aux_data = aux_header_writer::write_aux_header(version, &corrected_header);
+    let aux_data = if nothing_changed {
+        raw_meta.and_then(|m| m.aux_header.clone()).unwrap_or_else(|| {
+            aux_header_writer::write_aux_header_with_maintenance(
+                version,
+                &corrected_header,
+                aux_maint,
+            )
+        })
+    } else {
+        aux_header_writer::write_aux_header_with_maintenance(
+            version,
+            &corrected_header,
+            aux_maint,
+        )
+    };
     fhw.add_section(output, section_names::AUX_HEADER, &aux_data)?;
 
     // Header (uses corrected HANDSEED)

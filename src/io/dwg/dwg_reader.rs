@@ -188,6 +188,8 @@ pub struct DwgFileHeaderInfo {
     pub version: DwgVersion,
     /// ACAD maintenance version
     pub acad_maintenance_version: u8,
+    /// Byte at offset 0x0C in the file header (1 in AC15, 3 in AC18/AC21)
+    pub byte_0x0c: u8,
     /// Preview image address
     pub preview_address: i32,
     /// DWG internal version byte
@@ -196,6 +198,8 @@ pub struct DwgFileHeaderInfo {
     pub app_release_version: u8,
     /// Drawing code page
     pub code_page: u16,
+    /// Bytes 0x15..0x18 in AC18/AC21 file metadata (`None` for AC15)
+    pub bytes_0x15_0x17: Option<[u8; 3]>,
     /// Security type
     pub security_type: i32,
     /// Summary info address
@@ -1523,6 +1527,29 @@ impl<R: Read + Seek> DwgReader<R> {
         let mut document = crate::document::CadDocument::with_version(dxf_version);
         document.maintenance_version = info.acad_maintenance_version;
         document.dwg_source_version = Some(dxf_version);
+        document.dwg_header_identity = Some(crate::document::DwgFileHeaderIdentity {
+            maintenance_version: info.acad_maintenance_version,
+            byte_0x0c: info.byte_0x0c,
+            app_dwg_version: info.dwg_version,
+            app_maintenance_version: info.app_release_version,
+            bytes_0x15_0x17: info.bytes_0x15_0x17,
+        });
+        let is_encrypted = info.security_type != 0
+            || self.decryption_key.is_some()
+            || info
+                .section_descriptors
+                .iter()
+                .any(|s| s.name == "AcDb:Security");
+        let capture_metadata = !is_encrypted
+            && (self.options.capture_raw_records || std::env::var_os("ACADRUST_RAW_ALL").is_some());
+        let mut raw_template: Option<Vec<u8>> = None;
+        let mut raw_file_dep_list: Option<Vec<u8>> = None;
+        let has_file_dep_list = info
+            .section_descriptors
+            .iter()
+            .any(|s| s.name == "AcDb:FileDepList");
+        let mut raw_summary_info: Option<Vec<u8>> = None;
+        let mut raw_preview: Option<(Vec<u8>, u64)> = None;
 
         // 2. Read Classes (AcDb:Classes)
         match self.get_section_buffer("AcDb:Classes", &info) {
@@ -1533,7 +1560,10 @@ impl<R: Read + Seek> DwgReader<R> {
                     info.acad_maintenance_version,
                     crate::io::dxf::code_page::encoding_from_dwg_code_page(info.code_page),
                 ) {
-                    Ok(classes) => document.classes = classes,
+                    Ok(classes) => {
+                        document.source_class_count = Some(classes.len());
+                        document.classes = classes;
+                    }
                     Err(e) => report_read_error(
                         &mut self.notifications,
                         &mut diagnostics,
@@ -1612,6 +1642,23 @@ impl<R: Read + Seek> DwgReader<R> {
                 ),
                 Err(error) => return Err(error),
             }
+            if capture_metadata {
+                raw_template = Some(template_buf);
+            }
+        } else if capture_metadata && info.is_ac18_format {
+            if let Some(size) = info
+                .section_descriptors
+                .iter()
+                .find(|s| {
+                    s.name == "AcDb:Template"
+                        && s.page_count == 0
+                        && s.pages.is_empty()
+                        && s.compressed_size <= 64
+                })
+                .map(|s| s.compressed_size as usize)
+            {
+                raw_template = Some(vec![0u8; size]);
+            }
         }
         let empty_sparse_dependencies = info.is_ac18_format
             && info.section_descriptors.iter().any(|s| {
@@ -1620,12 +1667,10 @@ impl<R: Read + Seek> DwgReader<R> {
                     && s.page_count == 0
                     && s.pages.is_empty()
             });
-        if !empty_sparse_dependencies
-            && info
-                .section_descriptors
-                .iter()
-                .any(|s| s.name == "AcDb:FileDepList")
-        {
+        if empty_sparse_dependencies && capture_metadata {
+            raw_file_dep_list = Some(vec![0u8; 8]);
+        }
+        if !empty_sparse_dependencies && has_file_dep_list {
             // The section map marks this section 2 ("unknown") where other
             // sections hold 0; without a password its pages are plain.
             if self.decryption_key.is_none() {
@@ -1638,11 +1683,15 @@ impl<R: Read + Seek> DwgReader<R> {
             let dependencies =
                 self.get_section_buffer("AcDb:FileDepList", &info)
                     .and_then(|bytes| {
-                        super::file_dependencies::read(
+                        let parsed = super::file_dependencies::read(
                             &bytes,
                             dxf_version,
                             crate::io::dxf::code_page::encoding_from_dwg_code_page(info.code_page),
-                        )
+                        );
+                        if capture_metadata {
+                            raw_file_dep_list = Some(bytes);
+                        }
+                        parsed
                     });
             match dependencies {
                 Ok(files) => document.file_dependencies = files,
@@ -1881,6 +1930,9 @@ impl<R: Read + Seek> DwgReader<R> {
                                 {
                                     document.preview =
                                         crate::io::dwg::preview::parse_preview(&buf, base);
+                                    if capture_metadata && info.section_descriptors.is_empty() {
+                                        raw_preview = Some((buf, base));
+                                    }
                                 }
                             }
                         }
@@ -1905,6 +1957,69 @@ impl<R: Read + Seek> DwgReader<R> {
                 .unwrap_or(true);
             let encoding = crate::io::dxf::code_page::encoding_from_dwg_code_page(info.code_page);
             document.summary_info = parse_summary_info(&buf, utf16, encoding);
+            if capture_metadata {
+                raw_summary_info = Some(buf);
+            }
+        }
+
+        // Capture decompressed source metadata sections for same-version
+        // preserve_unchanged_records saves (unencrypted files only).
+        if capture_metadata {
+            let has_section = |name: &str| {
+                info.section_descriptors.iter().any(|s| s.name == name)
+                    || info.section_locators.contains_key(name)
+            };
+            if raw_preview.is_none() && has_section("AcDb:Preview") {
+                if let Ok(buf) = self.get_section_buffer("AcDb:Preview", &info) {
+                    let base = info.preview_address.max(0) as u64;
+                    raw_preview = Some((buf, base));
+                }
+            }
+            let app_info_history = info
+                .section_descriptors
+                .iter()
+                .find(|s| s.name == "AcDb:AppInfoHistory")
+                .map(|s| crate::document::RawSectionMeta {
+                    hash_code: s.hash_code,
+                    encoding: s.encoding,
+                    max_page_size: s.decompressed_size,
+                })
+                .and_then(|meta| {
+                    self.get_section_buffer("AcDb:AppInfoHistory", &info)
+                        .ok()
+                        .map(|buf| (buf, meta))
+                });
+            let rev_history = if has_section("AcDb:RevHistory") {
+                self.get_section_buffer("AcDb:RevHistory", &info).ok()
+            } else {
+                None
+            };
+            let aux_header = if has_section("AcDb:AuxHeader") {
+                self.get_section_buffer("AcDb:AuxHeader", &info).ok()
+            } else {
+                None
+            };
+            let obj_free_space = if has_section("AcDb:ObjFreeSpace") {
+                self.get_section_buffer("AcDb:ObjFreeSpace", &info).ok()
+            } else {
+                None
+            };
+            document.raw_dwg_metadata_sections =
+                Some(std::sync::Arc::new(crate::document::RawDwgMetadataSections {
+                    app_info_history,
+                    has_file_dep_list,
+                    file_dep_list: raw_file_dep_list,
+                    captured_file_dependencies: document.file_dependencies.clone(),
+                    summary_info: raw_summary_info,
+                    captured_summary_info: document.summary_info.clone(),
+                    preview: raw_preview,
+                    captured_preview: document.preview.clone(),
+                    rev_history,
+                    template: raw_template,
+                    captured_measurement: document.header.measurement,
+                    aux_header,
+                    obj_free_space,
+                }));
         }
 
         // R2000/R14 down-saved gradient hatches store their gradient in the
@@ -2013,10 +2128,12 @@ impl<R: Read + Seek> DwgReader<R> {
             version_string,
             version,
             acad_maintenance_version: 0,
+            byte_0x0c: 0,
             preview_address: 0,
             dwg_version: 0,
             app_release_version: 0,
             code_page: 0,
+            bytes_0x15_0x17: None,
             security_type: 0,
             summary_info_addr: 0,
             vba_project_addr: 0,
@@ -2082,8 +2199,8 @@ impl<R: Read + Seek> DwgReader<R> {
         // Maintenance version (1 byte)
         info.acad_maintenance_version = self.stream.read_u8()?;
 
-        // Skip 1 byte
-        self.stream.read_exact(&mut [0u8; 1])?;
+        // Byte 0x0C (1 byte)
+        info.byte_0x0c = self.stream.read_u8()?;
 
         // Preview address (4 bytes)
         info.preview_address = self.stream.read_i32::<LittleEndian>()?;
@@ -2097,8 +2214,10 @@ impl<R: Read + Seek> DwgReader<R> {
         // Drawing code page (2 bytes)
         info.code_page = self.stream.read_u16::<LittleEndian>()?;
 
-        // Skip 3 bytes
-        self.stream.read_exact(&mut [0u8; 3])?;
+        // Bytes 0x15..0x18 (3 bytes)
+        let mut b15_17 = [0u8; 3];
+        self.stream.read_exact(&mut b15_17)?;
+        info.bytes_0x15_0x17 = Some(b15_17);
 
         // Security type (4 bytes)
         info.security_type = self.stream.read_i32::<LittleEndian>()?;
@@ -2151,18 +2270,19 @@ impl<R: Read + Seek> DwgReader<R> {
         // Seek past the version string (6 bytes already read)
         self.stream.seek(SeekFrom::Start(6))?;
 
-        // 0x06: 5 zero bytes + maintenance version + 1 unknown byte (7 bytes total)
+        // 0x06: 5 zero bytes + maintenance version + 0x0C byte (7 bytes total)
         let mut pad = [0u8; 5];
         self.stream.read_exact(&mut pad)?;
         info.acad_maintenance_version = self.stream.read_u8()?;
-        let _unknown = self.stream.read_u8()?;
+        info.byte_0x0c = self.stream.read_u8()?;
 
         // 0x0D: Preview seeker (4 bytes LE)
         info.preview_address = self.stream.read_i32::<LittleEndian>()?;
 
-        // 0x11: Magic bytes (2 bytes)
-        let _magic1 = self.stream.read_u8()?;
-        let _magic2 = self.stream.read_u8()?;
+        // 0x11: Writer application version + maintenance bytes (2 bytes)
+        info.dwg_version = self.stream.read_u8()?;
+        info.app_release_version = self.stream.read_u8()?;
+        info.bytes_0x15_0x17 = None;
 
         // 0x13: Code page (2 bytes LE)
         info.code_page = self.stream.read_u16::<LittleEndian>()?;
@@ -4512,10 +4632,12 @@ mod section_recovery_tests {
             version_string: "AC1015".to_owned(),
             version: DwgVersion::AC15,
             acad_maintenance_version: 0,
+            byte_0x0c: 0,
             preview_address: 0,
             dwg_version: 0,
             app_release_version: 0,
             code_page: 0,
+            bytes_0x15_0x17: None,
             security_type: 0,
             summary_info_addr: 0,
             vba_project_addr: 0,
@@ -4536,10 +4658,12 @@ mod section_recovery_tests {
             version_string: "AC1018".to_owned(),
             version: DwgVersion::AC18,
             acad_maintenance_version: 0,
+            byte_0x0c: 0,
             preview_address: 0,
             dwg_version: 0,
             app_release_version: 0,
             code_page: 0,
+            bytes_0x15_0x17: None,
             security_type: 0,
             summary_info_addr: 0,
             vba_project_addr: 0,

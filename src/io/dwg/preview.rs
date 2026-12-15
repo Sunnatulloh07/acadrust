@@ -165,6 +165,39 @@ pub fn empty_preview() -> Vec<u8> {
     out
 }
 
+/// Preserve raw `AcDb:Preview` section bytes verbatim while relocating any
+/// absolute image-descriptor `start` offsets from `old_base` to `new_base`.
+///
+/// When `old_base == new_base` (or the container has 0 image descriptors),
+/// returns `raw` unchanged byte-for-byte.
+pub(crate) fn rebase_preview_offsets(raw: &[u8], old_base: u64, new_base: u64) -> Vec<u8> {
+    if old_base == new_base || raw.len() < 21 || raw[..16] != start_sentinels::PREVIEW {
+        return raw.to_vec();
+    }
+    let mut out = raw.to_vec();
+    let count = out[20] as usize;
+    let mut off = 21usize;
+    for _ in 0..count {
+        if off + 9 > out.len() {
+            break;
+        }
+        let start = u32::from_le_bytes([
+            out[off + 1],
+            out[off + 2],
+            out[off + 3],
+            out[off + 4],
+        ]) as u64;
+        if let Some(rel) = start.checked_sub(old_base) {
+            if rel <= out.len() as u64 {
+                let rebased = (new_base + rel) as u32;
+                out[off + 1..off + 5].copy_from_slice(&rebased.to_le_bytes());
+            }
+        }
+        off += 9;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

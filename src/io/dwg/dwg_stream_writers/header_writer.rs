@@ -314,18 +314,14 @@ fn r2013_plus(v: DxfVersion) -> bool {
 //  Julian date helpers
 // ════════════════════════════════════════════════════════════════════════════
 
+#[cfg(test)]
 fn julian_to_day_ms(julian: f64) -> (i32, i32) {
-    let day = julian as i32;
-    let fraction = julian - day as f64;
-    let ms = (fraction * 86_400_000.0) as i32;
-    (day, ms)
+    crate::document::julian_or_timespan_to_day_ms(julian)
 }
 
+#[cfg(test)]
 fn timespan_to_day_ms(days_fraction: f64) -> (i32, i32) {
-    let days = days_fraction as i32;
-    let fraction = days_fraction - days as f64;
-    let ms = (fraction * 86_400_000.0) as i32;
-    (days, ms)
+    crate::document::julian_or_timespan_to_day_ms(days_fraction)
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -497,9 +493,9 @@ fn write_header_fields(w: &mut SectionWriter, v: DxfVersion, h: &HeaderVariables
 
     // ── Date/time (Common) ──
     // DWG stores universal time.
-    let (cd, cms) = julian_to_day_ms(h.universal_create_or_local());
+    let (cd, cms) = h.dwg_create_day_ms();
     w.write_datetime(cd, cms);
-    let (ud, ums) = julian_to_day_ms(h.universal_update_or_local());
+    let (ud, ums) = h.dwg_update_day_ms();
     w.write_datetime(ud, ums);
 
     if r2004_plus(v) {
@@ -508,9 +504,9 @@ fn write_header_fields(w: &mut SectionWriter, v: DxfVersion, h: &HeaderVariables
         w.write_bit_long(0); // unknown
     }
 
-    let (ted, tems) = timespan_to_day_ms(h.total_editing_time);
+    let (ted, tems) = h.dwg_total_editing_day_ms();
     w.write_timespan(ted, tems);
-    let (ued, uems) = timespan_to_day_ms(h.user_elapsed_time);
+    let (ued, uems) = h.dwg_user_elapsed_day_ms();
     w.write_timespan(ued, uems);
 
     // ── Current entity color ──

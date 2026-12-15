@@ -460,13 +460,16 @@ fn read_header_fields(r: &mut SectionReader, v: DxfVersion, h: &mut HeaderVariab
 
     // ── Date/time (Common) ──
     // DWG stores universal time (TDUCREATE / TDUUPDATE); the file has no time
-    // zone, so the local values start out equal to them.
+    // zone, so the local values start out equal to them. Keep the exact
+    // integer (day, ms) pairs so unchanged dates round-trip losslessly.
     let (cd, cms) = r.read_datetime();
     h.universal_create_date_julian = day_ms_to_julian(cd, cms);
     h.create_date_julian = h.universal_create_date_julian;
+    h.raw_dwg_dates.create = Some((h.universal_create_date_julian, (cd, cms)));
     let (ud, ums) = r.read_datetime();
     h.universal_update_date_julian = day_ms_to_julian(ud, ums);
     h.update_date_julian = h.universal_update_date_julian;
+    h.raw_dwg_dates.update = Some((h.universal_update_date_julian, (ud, ums)));
 
     if r2004_plus(v) {
         r.read_bit_long(); // unknown
@@ -476,8 +479,10 @@ fn read_header_fields(r: &mut SectionReader, v: DxfVersion, h: &mut HeaderVariab
 
     let (ted, tems) = r.read_timespan();
     h.total_editing_time = day_ms_to_timespan(ted, tems);
+    h.raw_dwg_dates.total_editing = Some((h.total_editing_time, (ted, tems)));
     let (ued, uems) = r.read_timespan();
     h.user_elapsed_time = day_ms_to_timespan(ued, uems);
+    h.raw_dwg_dates.user_elapsed = Some((h.user_elapsed_time, (ued, uems)));
 
     // ── Current entity color ──
     h.current_entity_color = r.read_cm_color();

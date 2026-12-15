@@ -49,6 +49,12 @@ pub struct DwgFileHeaderWriterAC15 {
     version: DxfVersion,
     /// ACAD maintenance release version at file-header offset 0x0B.
     maintenance_version: u8,
+    /// Format byte at file-header offset 0x0C (default 1).
+    byte_0x0c: u8,
+    /// Writer application DWG version byte at file-header offset 0x11 (default 0x1B).
+    app_dwg_version: u8,
+    /// Writer application maintenance byte at file-header offset 0x12 (default 0x19).
+    app_maintenance_version: u8,
     /// Compact DWG code-page index.
     code_page: u16,
     /// Ordered map of section name → (locator record, section data).
@@ -131,6 +137,9 @@ impl DwgFileHeaderWriterAC15 {
         Self {
             version,
             maintenance_version: 15,
+            byte_0x0c: 1,
+            app_dwg_version: 0x1B,
+            app_maintenance_version: 0x19,
             code_page: 30,
             records,
         }
@@ -139,6 +148,14 @@ impl DwgFileHeaderWriterAC15 {
     /// Preserve the source document's maintenance release version.
     pub fn set_maintenance_version(&mut self, maintenance_version: u8) {
         self.maintenance_version = maintenance_version;
+    }
+
+    /// Preserve the source document's writer-identity bytes (0x0B, 0x0C, 0x11, 0x12).
+    pub(crate) fn set_header_identity(&mut self, id: crate::document::DwgFileHeaderIdentity) {
+        self.maintenance_version = id.maintenance_version;
+        self.byte_0x0c = id.byte_0x0c;
+        self.app_dwg_version = id.app_dwg_version;
+        self.app_maintenance_version = id.app_maintenance_version;
     }
 
     pub fn set_code_page(&mut self, code_page: u16) {
@@ -215,9 +232,9 @@ impl DwgFileHeaderWriterAC15 {
         let version_str = self.version.as_str();
         buf.extend_from_slice(version_str.as_bytes());
 
-        // 0x06: 5 zero bytes + maintenance version + 1 (7 bytes total)
+        // 0x06: 5 zero bytes + maintenance version + 0x0C byte (7 bytes total)
         // In R14, bytes 0x06..0x0B are zeros and ACADMAINTVER, then 0x0C = 1
-        buf.extend_from_slice(&[0, 0, 0, 0, 0, self.maintenance_version, 1]);
+        buf.extend_from_slice(&[0, 0, 0, 0, 0, self.maintenance_version, self.byte_0x0c]);
 
         // 0x0D: Preview seeker (4-byte absolute address)
         let preview_seeker = self
@@ -227,8 +244,8 @@ impl DwgFileHeaderWriterAC15 {
         buf.write_i32::<LittleEndian>(preview_seeker)?;
 
         // 0x11: application/version bytes. The AC15 reader and the known-good
-        // R2000 fixtures use this fixed pair for the whole R13-R2000 family.
-        buf.extend_from_slice(&[0x1B, 0x19]);
+        // R2000 fixtures use [0x1B, 0x19] by default for the R13-R2000 family.
+        buf.extend_from_slice(&[self.app_dwg_version, self.app_maintenance_version]);
 
         // 0x13: Compact DWG code-page index.
         buf.write_u16::<LittleEndian>(self.code_page)?;

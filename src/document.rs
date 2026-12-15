@@ -826,6 +826,10 @@ pub struct HeaderVariables {
     pub total_editing_time: f64,
     /// User elapsed time in days
     pub user_elapsed_time: f64,
+    /// Exact `(day, ms)` pairs read from a DWG header so unchanged dates
+    /// round-trip bit-for-bit without float truncation.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) raw_dwg_dates: RawDwgHeaderDates,
 
     // ==================== Metadata ====================
     /// Fingerprint GUID
@@ -866,6 +870,42 @@ pub struct HeaderVariables {
     pub current_mleader_style_name: String,
 }
 
+/// Exact `(day, ms)` integer pairs read from a DWG `AcDb:Header`, paired with
+/// the `f64` value produced on read so the writer emits the exact integers
+/// whenever the caller did not modify the corresponding `f64` field.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RawDwgHeaderDates {
+    pub create: Option<(f64, (i32, i32))>,
+    pub update: Option<(f64, (i32, i32))>,
+    pub total_editing: Option<(f64, (i32, i32))>,
+    pub user_elapsed: Option<(f64, (i32, i32))>,
+}
+
+impl PartialEq for RawDwgHeaderDates {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+/// Convert a Julian day or day-fraction timespan into `(day, milliseconds)`
+/// rounded to the nearest millisecond, carrying overflow into `day`.
+pub(crate) fn julian_or_timespan_to_day_ms(value: f64) -> (i32, i32) {
+    if !value.is_finite() {
+        return (0, 0);
+    }
+    let mut day = value.trunc() as i32;
+    let fraction = value - f64::from(day);
+    let mut ms = (fraction * 86_400_000.0).round() as i32;
+    if ms >= 86_400_000 {
+        day = day.saturating_add(1);
+        ms -= 86_400_000;
+    } else if ms <= -86_400_000 {
+        day = day.saturating_sub(1);
+        ms += 86_400_000;
+    }
+    (day, ms)
+}
+
 impl HeaderVariables {
     pub fn universal_create_or_local(&self) -> f64 {
         if self.universal_create_date_julian != 0.0 {
@@ -881,6 +921,46 @@ impl HeaderVariables {
         } else {
             self.update_date_julian
         }
+    }
+
+    pub(crate) fn dwg_create_day_ms(&self) -> (i32, i32) {
+        let value = self.universal_create_or_local();
+        if let Some((orig, pair)) = self.raw_dwg_dates.create {
+            if value.to_bits() == orig.to_bits() {
+                return pair;
+            }
+        }
+        julian_or_timespan_to_day_ms(value)
+    }
+
+    pub(crate) fn dwg_update_day_ms(&self) -> (i32, i32) {
+        let value = self.universal_update_or_local();
+        if let Some((orig, pair)) = self.raw_dwg_dates.update {
+            if value.to_bits() == orig.to_bits() {
+                return pair;
+            }
+        }
+        julian_or_timespan_to_day_ms(value)
+    }
+
+    pub(crate) fn dwg_total_editing_day_ms(&self) -> (i32, i32) {
+        let value = self.total_editing_time;
+        if let Some((orig, pair)) = self.raw_dwg_dates.total_editing {
+            if value.to_bits() == orig.to_bits() {
+                return pair;
+            }
+        }
+        julian_or_timespan_to_day_ms(value)
+    }
+
+    pub(crate) fn dwg_user_elapsed_day_ms(&self) -> (i32, i32) {
+        let value = self.user_elapsed_time;
+        if let Some((orig, pair)) = self.raw_dwg_dates.user_elapsed {
+            if value.to_bits() == orig.to_bits() {
+                return pair;
+            }
+        }
+        julian_or_timespan_to_day_ms(value)
     }
 }
 
@@ -1210,6 +1290,7 @@ impl Default for HeaderVariables {
             universal_update_date_julian: 0.0,
             total_editing_time: 0.0,
             user_elapsed_time: 0.0,
+            raw_dwg_dates: RawDwgHeaderDates::default(),
 
             // Metadata
             fingerprint_guid: String::new(),
@@ -1316,6 +1397,53 @@ pub struct FileDependency {
     pub file_size: u32,
     pub affects_graphics: bool,
     pub reference_count: u32,
+}
+
+/// Source DWG file-header writer-identity bytes captured on read.
+///
+/// Re-emitted on same-version `preserve_unchanged_records` saves so AutoCAD
+/// does not mistake the file for one saved by an older release and strip
+/// persistent reactors (`ACAD_REACTORS`) on load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DwgFileHeaderIdentity {
+    /// Byte 0x0B: ACAD maintenance release version.
+    pub maintenance_version: u8,
+    /// Byte 0x0C: format byte (typically 1 in AC15, 3 in AC18/AC21).
+    pub byte_0x0c: u8,
+    /// Byte 0x11: writer application DWG version.
+    pub app_dwg_version: u8,
+    /// Byte 0x12: writer application maintenance release version.
+    pub app_maintenance_version: u8,
+    /// Bytes 0x15..0x18 (present in AC18/AC21; `None` in AC15).
+    pub bytes_0x15_0x17: Option<[u8; 3]>,
+}
+
+/// Source descriptor hints for optional metadata sections (AC18/AC21).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RawSectionMeta {
+    pub hash_code: u64,
+    pub encoding: u64,
+    pub max_page_size: u64,
+}
+
+/// Decompressed source metadata sections captured on DWG read (for
+/// unencrypted files) so same-version `preserve_unchanged_records` saves can
+/// emit them verbatim without regenerating or dropping them.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RawDwgMetadataSections {
+    pub app_info_history: Option<(Vec<u8>, RawSectionMeta)>,
+    pub has_file_dep_list: bool,
+    pub file_dep_list: Option<Vec<u8>>,
+    pub captured_file_dependencies: Vec<FileDependency>,
+    pub summary_info: Option<Vec<u8>>,
+    pub captured_summary_info: SummaryInfo,
+    pub preview: Option<(Vec<u8>, u64)>,
+    pub captured_preview: Option<Preview>,
+    pub rev_history: Option<Vec<u8>>,
+    pub template: Option<Vec<u8>>,
+    pub captured_measurement: i16,
+    pub aux_header: Option<Vec<u8>>,
+    pub obj_free_space: Option<Vec<u8>>,
 }
 
 /// A CAD document containing all drawing data
@@ -1475,6 +1603,21 @@ pub struct CadDocument {
     /// corruption; the writer drops them on an incompatible cross-version save.
     /// `None` when not loaded from DWG (new/DXF).
     pub dwg_source_version: Option<DxfVersion>,
+
+    /// Source file-header writer-identity bytes captured on DWG read.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) dwg_header_identity: Option<DwgFileHeaderIdentity>,
+
+    /// Decompressed metadata sections captured on unencrypted DWG read for
+    /// same-version `preserve_unchanged_records` passthrough.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) raw_dwg_metadata_sections: Option<Arc<RawDwgMetadataSections>>,
+
+    /// Number of class entries read from the source DWG's `AcDb:Classes`
+    /// section. Used in preserve mode to keep source class metadata intact
+    /// while still updating counts for newly appended classes.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) source_class_count: Option<usize>,
 
     /// Embedded preview/thumbnail image. Populated by the DWG reader from the
     /// file's preview section; the DWG writer embeds it when `Some` and emits an
@@ -1695,6 +1838,9 @@ impl CadDocument {
             reactors_by_handle: SeededMap::default(),
             block_entity_handles: SeededMap::default(),
             dwg_source_version: None,
+            dwg_header_identity: None,
+            raw_dwg_metadata_sections: None,
+            source_class_count: None,
             preview: None,
             raw_acds_data: None,
             r12_header_raw: None,

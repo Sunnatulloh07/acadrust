@@ -53,6 +53,14 @@ pub struct DwgFileHeaderWriterAC18 {
     version: DxfVersion,
     /// ACAD maintenance release version (preserved from source file).
     maintenance_version: u8,
+    /// Format byte at offset 0x0C (default 3).
+    byte_0x0c: u8,
+    /// Writer application DWG version byte at offset 0x11 (default 33 / 0x21).
+    app_dwg_version: u8,
+    /// Writer application maintenance release version at offset 0x12.
+    app_maintenance_version: u8,
+    /// Bytes at offsets 0x15..0x18 (default `[0, 0, 0]`).
+    bytes_0x15_0x17: [u8; 3],
     /// Compact DWG code-page index.
     code_page: u16,
     /// Section descriptors, keyed by section name.
@@ -102,6 +110,10 @@ impl DwgFileHeaderWriterAC18 {
         Ok(Self {
             version,
             maintenance_version,
+            byte_0x0c: 3,
+            app_dwg_version: 33,
+            app_maintenance_version: maintenance_version,
+            bytes_0x15_0x17: [0u8; 3],
             code_page: 30,
             descriptors: IndexMap::new(),
             local_section_maps: Vec::new(),
@@ -123,6 +135,15 @@ impl DwgFileHeaderWriterAC18 {
 
     pub fn set_code_page(&mut self, code_page: u16) {
         self.code_page = code_page;
+    }
+
+    /// Preserve source writer-identity bytes (0x0B, 0x0C, 0x11, 0x12, 0x15..0x17).
+    pub(crate) fn set_header_identity(&mut self, id: crate::document::DwgFileHeaderIdentity) {
+        self.maintenance_version = id.maintenance_version;
+        self.byte_0x0c = id.byte_0x0c;
+        self.app_dwg_version = id.app_dwg_version;
+        self.app_maintenance_version = id.app_maintenance_version;
+        self.bytes_0x15_0x17 = id.bytes_0x15_0x17.unwrap_or([0u8; 3]);
     }
 
     /// Get the file offset where the AcDbObjects section starts.
@@ -487,7 +508,7 @@ impl DwgFileHeaderWriterAC18 {
         output.write_all(&[self.maintenance_version])?;
 
         // 0x0C: Byte (0x00, 0x01, or 0x03)
-        output.write_all(&[3u8])?;
+        output.write_all(&[self.byte_0x0c])?;
 
         // 0x0D: Preview address (4 bytes) — points to preview page + 0x20 header
         let preview_addr = self
@@ -497,20 +518,17 @@ impl DwgFileHeaderWriterAC18 {
             .map_or(0u32, |s| (s.seeker as u32) + 0x20);
         output.write_u32::<LittleEndian>(preview_addr)?;
 
-        // 0x11: DWG version byte (0x21 for AC1021, 0x21 for AC1024+)
-        // The ODA spec shows different values per version, but many real-world
-        // files (including our reference General.dwg) use 0x21 for AC1024.
-        // We preserve the original file's value via maintenance_version context.
-        output.write_all(&[33u8])?;
+        // 0x11: DWG version byte (0x21 by default for AC18/AC24+)
+        output.write_all(&[self.app_dwg_version])?;
 
         // 0x12: Maintenance release version (app)
-        output.write_all(&[self.maintenance_version])?;
+        output.write_all(&[self.app_maintenance_version])?;
 
         // 0x13: Codepage (2 bytes)
         output.write_u16::<LittleEndian>(self.code_page)?;
 
-        // 0x15: 3 zero bytes
-        output.write_all(&[0u8; 3])?;
+        // 0x15: 3 identity/reserved bytes
+        output.write_all(&self.bytes_0x15_0x17)?;
 
         // 0x18: SecurityType (4 bytes)
         output.write_i32::<LittleEndian>(0)?;

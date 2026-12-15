@@ -57,11 +57,19 @@ pub fn dwg_maintenance_version(version: DxfVersion) -> i16 {
 /// # Returns
 /// Raw section bytes.
 pub fn write_aux_header(version: DxfVersion, header: &HeaderVariables) -> Vec<u8> {
+    write_aux_header_with_maintenance(version, header, dwg_maintenance_version(version))
+}
+
+/// Write the AuxHeader section using an explicit maintenance release version.
+pub fn write_aux_header_with_maintenance(
+    version: DxfVersion,
+    header: &HeaderVariables,
+    maintenance_ver: i16,
+) -> Vec<u8> {
     let dwg_version = DwgVersion::from_dxf_version(version).unwrap_or(DwgVersion::AC15);
     let mut writer = DwgBitWriter::new(dwg_version, version);
 
     let internal_ver = dwg_internal_version(version);
-    let maintenance_ver: i16 = dwg_maintenance_version(version);
     // R2018+ widens every maintenance field to RL. Writing RS there shifts the
     // educational plot stamp onto the save counter, which flags the file as
     // student-made.
@@ -125,11 +133,11 @@ pub fn write_aux_header(version: DxfVersion, header: &HeaderVariables) -> Vec<u8
     }
 
     // TD: TDCREATE (Julian date as 8 bytes: day + milliseconds)
-    let (create_day, create_ms) = julian_from_f64(header.universal_create_or_local());
+    let (create_day, create_ms) = header.dwg_create_day_ms();
     writer.write_8bit_julian_date(create_day, create_ms);
 
     // TD: TDUPDATE (Julian date as 8 bytes)
-    let (update_day, update_ms) = julian_from_f64(header.universal_update_or_local());
+    let (update_day, update_ms) = header.dwg_update_day_ms();
     writer.write_8bit_julian_date(update_day, update_ms);
 
     // RL: HANDSEED (if < 0x7FFFFFFF, else -1)
@@ -166,11 +174,9 @@ pub fn write_aux_header(version: DxfVersion, header: &HeaderVariables) -> Vec<u8
 }
 
 /// Convert a Julian date f64 (day.fraction) into (day, milliseconds) pair.
+#[cfg(test)]
 fn julian_from_f64(julian: f64) -> (i32, i32) {
-    let day = julian as i32;
-    let fraction = julian - day as f64;
-    let ms = (fraction * 86_400_000.0) as i32;
-    (day, ms)
+    crate::document::julian_or_timespan_to_day_ms(julian)
 }
 
 #[cfg(test)]
