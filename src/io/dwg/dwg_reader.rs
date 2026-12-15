@@ -1329,11 +1329,7 @@ impl<R: Read + Seek> DwgReader<R> {
         // A decoder bug must reach the caller as `DxfError`, including when
         // failsafe is on. Record-level failures are handled inside the builder.
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.read_drawing(visit))) {
-            Ok(result) => result.map(|mut outcome| {
-                current_style_names(&mut outcome.document);
-                current_ucs_names(&mut outcome.document);
-                outcome
-            }),
+            Ok(result) => result,
             Err(payload) => Err(DxfError::Parse(format!(
                 "DWG reader failed: {}",
                 crate::io::dwg::unwind_message(payload.as_ref())
@@ -1443,6 +1439,8 @@ impl<R: Read + Seek> DwgReader<R> {
             }
             self.report_progress(1000);
             crate::document::sync_dimension_arrow_header(&mut document);
+            current_style_names(&mut document);
+            current_ucs_names(&mut document);
             let stats = crate::io::read::ReadStats::from_document(
                 &document,
                 SourceFormat::Dwg,
@@ -1540,8 +1538,9 @@ impl<R: Read + Seek> DwgReader<R> {
                 .section_descriptors
                 .iter()
                 .any(|s| s.name == "AcDb:Security");
-        let capture_metadata = !is_encrypted
-            && (self.options.capture_raw_records || std::env::var_os("ACADRUST_RAW_ALL").is_some());
+        let capture_records =
+            self.options.capture_raw_records || std::env::var_os("ACADRUST_RAW_ALL").is_some();
+        let capture_metadata = !is_encrypted && capture_records;
         let mut raw_template: Option<Vec<u8>> = None;
         let mut raw_file_dep_list: Option<Vec<u8>> = None;
         let has_file_dep_list = info
@@ -1586,6 +1585,7 @@ impl<R: Read + Seek> DwgReader<R> {
         self.report_progress(30);
 
         // 3. Read Header Variables (AcDb:Header)
+        let mut source_header_handles = None;
         match self.get_section_buffer("AcDb:Header", &info) {
             Ok(header_buf) => {
                 match crate::io::dwg::dwg_stream_readers::header_reader::read_header_with_encoding(
@@ -1594,7 +1594,12 @@ impl<R: Read + Seek> DwgReader<R> {
                     info.acad_maintenance_version,
                     crate::io::dxf::code_page::encoding_from_dwg_code_page(info.code_page),
                 ) {
-                    Ok(header_vars) => document.header = header_vars,
+                    Ok(header_vars) => {
+                        if capture_records {
+                            source_header_handles = Some(header_vars.dwg_header_handles());
+                        }
+                        document.header = header_vars;
+                    }
                     Err(e) if !failsafe => return Err(e),
                     Err(e) => report_read_error(
                         &mut self.notifications,
@@ -2070,8 +2075,20 @@ impl<R: Read + Seek> DwgReader<R> {
         }
         self.report_progress(1000);
         crate::document::sync_dimension_arrow_header(&mut document);
+        current_ucs_names(&mut document);
+        current_style_names(&mut document);
+        if let Some(source) = source_header_handles {
+            use crate::document::DwgHeaderHandleSnapshot;
+
+            // The builder can repair handles and resolve companion names.
+            // Use the loaded values to detect edits to the original references.
+            document.header.raw_dwg_handles.0 = Some(std::sync::Arc::new(DwgHeaderHandleSnapshot {
+                source,
+                loaded: document.header.dwg_header_handles(),
+            }));
+        }
         // AcDs bodies and round-trip data are restored after object decoding.
-        if self.options.capture_raw_records || std::env::var_os("ACADRUST_RAW_ALL").is_some() {
+        if capture_records {
             document.capture_record_snapshots();
         }
         diagnostics.extend(std::mem::take(&mut self.pending_diagnostics));
@@ -4756,6 +4773,11 @@ fn current_style_names(doc: &mut crate::document::CadDocument) {
     {
         doc.header.current_dimstyle_name = s.name.clone();
     }
+    if let Some(crate::objects::ObjectType::MLineStyle(style)) =
+        doc.objects.get(&doc.header.current_multiline_style_handle)
+    {
+        doc.header.multiline_style.clone_from(&style.name);
+    }
 }
 
 /// The current model and paper space UCS names from the header's UCSNAME
@@ -4772,5 +4794,11 @@ fn current_ucs_names(doc: &mut crate::document::CadDocument) {
     }
     if let Some(n) = name(doc, doc.header.paper_space_ucs_handle) {
         doc.header.paper_space_ucs_name = n;
+    }
+    if let Some(n) = name(doc, doc.header.ucs_base_handle) {
+        doc.header.ucs_base = n;
+    }
+    if let Some(n) = name(doc, doc.header.paper_ucs_base_handle) {
+        doc.header.paper_ucs_base = n;
     }
 }

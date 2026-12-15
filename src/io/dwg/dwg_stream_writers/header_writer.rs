@@ -553,7 +553,7 @@ fn write_header_fields(w: &mut SectionWriter, v: DxfVersion, h: &HeaderVariables
         w.write_handle_ref(DwgReferenceType::HardPointer, h.paper_ucs_ortho_ref);
         w.write_bit_short(h.paper_ucs_ortho_view);
         // PUCSBASE
-        w.write_handle_ref(DwgReferenceType::HardPointer, Handle::NULL);
+        w.write_handle_ref(DwgReferenceType::HardPointer, h.paper_ucs_base_handle);
 
         // Paper space orthographic origins (6 × 3BD) — default zeros
         for origin in &h.paper_ucs_ortho_origins {
@@ -580,7 +580,7 @@ fn write_header_fields(w: &mut SectionWriter, v: DxfVersion, h: &HeaderVariables
         w.write_handle_ref(DwgReferenceType::HardPointer, h.ucs_ortho_ref);
         w.write_bit_short(h.ucs_ortho_view);
         // UCSBASE
-        w.write_handle_ref(DwgReferenceType::HardPointer, Handle::NULL);
+        w.write_handle_ref(DwgReferenceType::HardPointer, h.ucs_base_handle);
 
         // Model space orthographic origins (6 × 3BD) — default zeros
         for origin in &h.ucs_ortho_origins {
@@ -819,7 +819,7 @@ fn write_header_fields(w: &mut SectionWriter, v: DxfVersion, h: &HeaderVariables
             h.acad_visualstyle_dict_handle,
         );
         if r2013_plus(v) {
-            w.write_handle_ref(DwgReferenceType::HardPointer, Handle::NULL); // unknown
+            w.write_handle_ref(DwgReferenceType::HardPointer, h.r2013_unknown_handle);
         }
     }
 
@@ -924,9 +924,9 @@ fn write_header_fields(w: &mut SectionWriter, v: DxfVersion, h: &HeaderVariables
 
         w.write_cm_color(&h.interference_color);
 
-        w.write_handle_ref(DwgReferenceType::HardPointer, Handle::NULL); // INTERFEREOBJVS
-        w.write_handle_ref(DwgReferenceType::HardPointer, Handle::NULL); // INTERFEREVPVS
-        w.write_handle_ref(DwgReferenceType::HardPointer, Handle::NULL); // DRAGVS
+        w.write_handle_ref(DwgReferenceType::HardPointer, h.interfere_obj_vs_handle);
+        w.write_handle_ref(DwgReferenceType::HardPointer, h.interfere_vp_vs_handle);
+        w.write_handle_ref(DwgReferenceType::HardPointer, h.drag_vs_handle);
 
         w.write_byte(h.cast_shadow as u8); // CSHADOW
         w.write_bit_double(h.shadow_plane_location);

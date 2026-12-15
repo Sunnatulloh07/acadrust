@@ -193,7 +193,11 @@ impl DwgWriter {
             // entries at its end, so the numbers it carries stay valid.
             add_missing_classes_except(&mut owned, &keep, preserve_same_version);
             if owned.version < DxfVersion::AC1027 {
+                let current_vx = owned.header.current_vx_handle;
                 prepare_legacy_document_except(&mut owned, &keep);
+                if preserve_same_version && owned.header.raw_dwg_handles.0.is_some() {
+                    owned.header.current_vx_handle = current_vx;
+                }
                 crate::objects::store_table_style_roundtrip_except(&mut owned, &keep);
                 crate::objects::store_visual_style_roundtrip_except(&mut owned, &keep);
             }
@@ -2138,15 +2142,8 @@ fn uses_paged_format(version: DxfVersion) -> bool {
     version >= DxfVersion::AC1018
 }
 
-/// Prepare the header for writing by synchronizing all handle references
-/// from the actual document objects and correcting the handle seed.
-///
-/// This is critical because after a DWG read-roundtrip, header handle
-/// references may be NULL (the header reader for R2007+ doesn't correctly
-/// read handles from the three-stream merged format). Without syncing,
-/// the header would write NULL handles for table controls and the root
-/// dictionary, causing IntelliCAD (and other CAD apps) to report
-/// "null object id" for every object.
+/// Resolve header references for writing and keep source values on a
+/// same-version preserving save.
 ///
 /// A document without EXTMIN/EXTMAX (the 1e20 defaults) gets the computed
 /// model-space extents, so that "Zoom Extents" works when the file is first
@@ -2155,6 +2152,7 @@ fn prepare_header(
     document: &CadDocument,
     handle_map: &[(u64, u32)],
     extents: &Option<crate::types::BoundingBox3D>,
+    preserve_same_version: bool,
 ) -> HeaderVariables {
     let mut h = document.header.clone();
     let emitted = |handle: Handle| {
@@ -2457,6 +2455,12 @@ fn prepare_header(
         };
         h.model_space_ucs_handle = named_ucs(&h.model_space_ucs_name);
         h.paper_space_ucs_handle = named_ucs(&h.paper_space_ucs_name);
+        if h.ucs_base_handle.is_null() {
+            h.ucs_base_handle = named_ucs(&h.ucs_base);
+        }
+        if h.paper_ucs_base_handle.is_null() {
+            h.paper_ucs_base_handle = named_ucs(&h.paper_ucs_base);
+        }
     }
 
     // ── Resolve and validate dim linetype handles against actual linetypes ──
@@ -2491,6 +2495,10 @@ fn prepare_header(
     // names no block is cleared.
     crate::document::apply_dimension_arrow_header(&document.block_records, &mut h);
 
+    if preserve_same_version {
+        preserve_header_handles(document, &mut h);
+    }
+
     // ── Correct HANDSEED ──
     let max_handle = handle_map.iter().map(|&(ha, _)| ha).max().unwrap_or(0);
     if h.handle_seed <= max_handle {
@@ -2518,6 +2526,141 @@ fn prepare_header(
     }
 
     h
+}
+
+fn preserve_header_handles(document: &CadDocument, output: &mut HeaderVariables) {
+    let header = &document.header;
+    let Some(snapshot) = &header.raw_dwg_handles.0 else {
+        return;
+    };
+    let source = &snapshot.source;
+    let loaded = &snapshot.loaded;
+
+    macro_rules! direct {
+        ($($handle:ident),+ $(,)?) => {
+            $(output.$handle = if header.$handle == loaded.$handle {
+                source.$handle
+            } else {
+                header.$handle
+            };)+
+        };
+    }
+    direct!(
+        current_vx_handle,
+        current_material_handle,
+        current_plotstyle_type,
+        current_plotstyle_handle,
+        ucs_ortho_ref,
+        paper_ucs_ortho_ref,
+        interfere_obj_vs_handle,
+        interfere_vp_vs_handle,
+        drag_vs_handle,
+        r2013_unknown_handle,
+        block_control_handle,
+        layer_control_handle,
+        style_control_handle,
+        linetype_control_handle,
+        view_control_handle,
+        ucs_control_handle,
+        vport_control_handle,
+        appid_control_handle,
+        dimstyle_control_handle,
+        vpent_hdr_control_handle,
+        named_objects_dict_handle,
+        acad_group_dict_handle,
+        acad_mlinestyle_dict_handle,
+        acad_layout_dict_handle,
+        acad_plotsettings_dict_handle,
+        acad_plotstylename_dict_handle,
+        acad_material_dict_handle,
+        acad_color_dict_handle,
+        acad_visualstyle_dict_handle,
+        model_space_block_handle,
+        paper_space_block_handle,
+        bylayer_linetype_handle,
+        byblock_linetype_handle,
+        continuous_linetype_handle,
+    );
+
+    // A changed handle takes precedence over its companion name. If only the
+    // name changed, resolve that name even when the old handle is still valid.
+    macro_rules! named {
+        ($handle:ident, $name:ident, $saved:ident, $resolve:expr) => {
+            output.$handle = if header.$handle != loaded.$saved.0 {
+                header.$handle
+            } else if header.$name != loaded.$saved.1 {
+                $resolve
+            } else {
+                source.$saved.0
+            };
+        };
+    }
+    macro_rules! named_table {
+        ($handle:ident, $name:ident, $saved:ident, $table:ident) => {
+            named!(
+                $handle,
+                $name,
+                $saved,
+                document
+                    .$table
+                    .get(&header.$name)
+                    .map_or(Handle::NULL, |entry| entry.handle)
+            );
+        };
+    }
+    named_table!(current_layer_handle, current_layer_name, current_layer, layers);
+    named_table!(
+        current_text_style_handle,
+        current_text_style_name,
+        current_text_style,
+        text_styles
+    );
+    named_table!(current_linetype_handle, current_linetype_name, current_linetype, line_types);
+    named_table!(current_dimstyle_handle, current_dimstyle_name, current_dimstyle, dim_styles);
+    named_table!(model_space_ucs_handle, model_space_ucs_name, model_space_ucs, ucss);
+    named_table!(paper_space_ucs_handle, paper_space_ucs_name, paper_space_ucs, ucss);
+    named_table!(ucs_base_handle, ucs_base, ucs_base, ucss);
+    named_table!(paper_ucs_base_handle, paper_ucs_base, paper_ucs_base, ucss);
+    named_table!(dim_text_style_handle, dim_text_style_name, dim_text_style, text_styles);
+    named_table!(dim_linetype_handle, dim_linetype_name, dim_linetype, line_types);
+    named_table!(dim_linetype1_handle, dim_linetype1_name, dim_linetype1, line_types);
+    named_table!(dim_linetype2_handle, dim_linetype2_name, dim_linetype2, line_types);
+
+    named!(
+        current_multiline_style_handle,
+        multiline_style,
+        current_multiline_style,
+        document
+            .objects
+            .get(&output.acad_mlinestyle_dict_handle)
+            .and_then(|object| match object {
+                crate::objects::ObjectType::Dictionary(dict) => dict.get(&header.multiline_style),
+                _ => None,
+            })
+            .unwrap_or(Handle::NULL)
+    );
+    macro_rules! arrow {
+        ($handle:ident, $name:ident) => {
+            named!(
+                $handle,
+                $name,
+                $name,
+                crate::document::dimension_arrow_handle_for_name(
+                    &document.block_records,
+                    &header.$name
+                )
+            );
+        };
+    }
+    arrow!(dim_arrow_block_handle, dim_arrow_block);
+    arrow!(dim_arrow_block1_handle, dim_arrow_block1);
+    arrow!(dim_arrow_block2_handle, dim_arrow_block2);
+    arrow!(dim_leader_arrow_block_handle, dim_leader_arrow_block);
+
+    // The normal seed check below still protects newly emitted records.
+    if header.handle_seed == loaded.handle_seed {
+        output.handle_seed = source.handle_seed;
+    }
 }
 
 /// Find the root dictionary handle by scanning the objects map.
@@ -2616,7 +2759,7 @@ fn write_ac15<W: Write + Seek>(
     let nothing_changed = is_unchanged_save(preserve_same_version, &report);
 
     // ── Phase 2: Prepare header (sync handles + correct HANDSEED) ──
-    let corrected_header = prepare_header(document, &handle_map_u32, &extents);
+    let corrected_header = prepare_header(document, &handle_map_u32, &extents, preserve_same_version);
 
     // ── Section: Header (uses synced + corrected header) ──
     let header_encoding = crate::io::dxf::code_page::encoding_from_dwg_code_page(
@@ -2779,7 +2922,7 @@ fn write_ac18<W: Write + Seek>(
     let nothing_changed = is_unchanged_save(preserve_same_version, &report);
 
     // ── Phase 2: Prepare header (sync handles + correct HANDSEED) ──
-    let corrected_header = prepare_header(document, &handle_map_u32, &extents);
+    let corrected_header = prepare_header(document, &handle_map_u32, &extents, preserve_same_version);
 
     // ── Section: Header (uses synced + corrected header) ──
     let header_encoding = crate::io::dxf::code_page::encoding_from_dwg_code_page(
@@ -3084,7 +3227,7 @@ fn write_ac21_impl<W: Write + Seek>(
     let nothing_changed = is_unchanged_save(preserve_same_version, &report);
 
     // ── Phase 2: Prepare header (sync handles + correct HANDSEED) ──
-    let corrected_header = prepare_header(document, &handle_map_u32, &extents);
+    let corrected_header = prepare_header(document, &handle_map_u32, &extents, preserve_same_version);
 
     // ── Sections in spec §5.1 stream order ──
     // AC21 add_section looks up encoding/encryption/page_size automatically
@@ -4635,7 +4778,7 @@ mod tests {
 
         // prepare_header should sync all handles from document objects
         let handle_map = vec![(1u64, 0u32), (2, 100), (3, 200)]; // dummy
-        let prepared = prepare_header(&doc, &handle_map, &None);
+        let prepared = prepare_header(&doc, &handle_map, &None, false);
 
         // Table control handles must be synced from the actual table objects
         assert_eq!(
@@ -4748,7 +4891,7 @@ mod tests {
         );
         doc.header.current_multiline_style_handle = Handle::NULL;
 
-        let prepared = prepare_header(&doc, &[], &None);
+        let prepared = prepare_header(&doc, &[], &None, false);
 
         assert_eq!(
             prepared.current_multiline_style_handle, dictionary_standard,
@@ -4783,7 +4926,7 @@ mod tests {
             .retain(|(name, _)| !name.eq_ignore_ascii_case("Standard"));
         doc.header.current_multiline_style_handle = Handle::NULL;
 
-        let prepared = prepare_header(&doc, &[], &None);
+        let prepared = prepare_header(&doc, &[], &None, false);
 
         assert_eq!(prepared.current_multiline_style_handle, recovery_handle);
     }

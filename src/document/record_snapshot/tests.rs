@@ -3,7 +3,7 @@ use crate::entities::{
     AttributeDefinition, AttributeEntity, Dimension, DimensionLinear, EntityType, Insert, Line,
     MText, Polyline3D, Table, TableCell,
 };
-use crate::objects::{ObjectType, SortEntitiesTable};
+use crate::objects::{ObjectType, SortEntitiesTable, VisualStyle};
 use crate::{
     CadDocument, DwgReadOptions, DwgReader, DwgWriteOptions, DwgWriter, DxfVersion, Handle, Vector3,
 };
@@ -2590,4 +2590,376 @@ fn preserve_mode_ac21_metadata_sections_filedeplist_and_encrypted_fallback() {
             .any(|s| s.name == section_names::APP_INFO_HISTORY),
         "Encrypted source must keep today's behaviour (no raw metadata passthrough)"
     );
+}
+
+fn raw_header(bytes: &[u8], version: DxfVersion) -> crate::document::HeaderVariables {
+    use crate::io::dwg::dwg_stream_readers::header_reader;
+
+    let mut reader = DwgReader::from_stream(Cursor::new(bytes));
+    let info = reader.read_file_header().unwrap();
+    let section = reader.get_section_buffer("AcDb:Header", &info).unwrap();
+    header_reader::read_header(&section, version, info.acad_maintenance_version).unwrap()
+}
+
+fn add_visual_style(doc: &mut CadDocument, name: &str) -> Handle {
+    let handle = doc.allocate_handle();
+    let mut style = VisualStyle::new();
+    style.handle = handle;
+    style.owner = doc.header.acad_visualstyle_dict_handle;
+    style.description = name.to_string();
+    style.properties = style.core_properties();
+    style.properties.extend(style.extended_properties());
+    doc.objects.insert(handle, ObjectType::VisualStyle(style));
+    let Some(ObjectType::Dictionary(dictionary)) =
+        doc.objects.get_mut(&doc.header.acad_visualstyle_dict_handle)
+    else {
+        panic!("missing visual style dictionary");
+    };
+    dictionary.add_entry(name, handle);
+    handle
+}
+
+#[test]
+fn preserve_mode_keeps_null_dim_linetype_handles() {
+    let preserve = DwgWriteOptions {
+        preserve_unchanged_records: true,
+    };
+
+    for version in [
+        DxfVersion::AC1021,
+        DxfVersion::AC1024,
+        DxfVersion::AC1027,
+        DxfVersion::AC1032,
+    ] {
+        let mut doc = CadDocument::with_version(version);
+        doc.header.dim_linetype_handle = Handle::NULL;
+        doc.header.dim_linetype1_handle = Handle::NULL;
+        doc.header.dim_linetype2_handle = Handle::NULL;
+        doc.header.dim_linetype_name.clear();
+        doc.header.dim_linetype1_name.clear();
+        doc.header.dim_linetype2_name.clear();
+        line(&mut doc, 1.0);
+
+        let src_bytes = DwgWriter::write_to_vec(&doc).unwrap();
+        let src_hdr = raw_header(&src_bytes, version);
+        assert_eq!(src_hdr.dim_linetype_handle, Handle::NULL, "{version:?}: source DIMLTYPE");
+        assert_eq!(src_hdr.dim_linetype1_handle, Handle::NULL, "{version:?}: source DIMLTEX1");
+        assert_eq!(src_hdr.dim_linetype2_handle, Handle::NULL, "{version:?}: source DIMLTEX2");
+
+        let loaded = read(src_bytes);
+        let saved_bytes = DwgWriter::write_to_vec_with_options(&loaded, &preserve).unwrap();
+
+        let dst_hdr = raw_header(&saved_bytes, version);
+        assert_eq!(
+            dst_hdr.dim_linetype_handle, Handle::NULL,
+            "{version:?}: preserve save must keep NULL DIMLTYPE handle"
+        );
+        assert_eq!(
+            dst_hdr.dim_linetype1_handle, Handle::NULL,
+            "{version:?}: preserve save must keep NULL DIMLTEX1 handle"
+        );
+        assert_eq!(
+            dst_hdr.dim_linetype2_handle, Handle::NULL,
+            "{version:?}: preserve save must keep NULL DIMLTEX2 handle"
+        );
+
+        let reloaded = read(saved_bytes);
+        assert_eq!(reloaded.header.dim_linetype_handle, Handle::NULL);
+        assert_eq!(reloaded.header.dim_linetype1_handle, Handle::NULL);
+        assert_eq!(reloaded.header.dim_linetype2_handle, Handle::NULL);
+        assert_eq!(reloaded.header.dim_linetype_name, "");
+        assert_eq!(reloaded.header.dim_linetype1_name, "");
+        assert_eq!(reloaded.header.dim_linetype2_name, "");
+    }
+}
+
+#[test]
+fn preserve_mode_keeps_visual_style_and_ucs_base_header_handles() {
+    use crate::tables::Ucs;
+
+    let preserve = DwgWriteOptions {
+        preserve_unchanged_records: true,
+    };
+
+    for version in [
+        DxfVersion::AC1021,
+        DxfVersion::AC1024,
+        DxfVersion::AC1027,
+        DxfVersion::AC1032,
+    ] {
+        let mut doc = CadDocument::with_version(version);
+        line(&mut doc, 1.0);
+
+        let vs_obj_h = add_visual_style(&mut doc, "InterfereObjVS");
+        let vs_vp_h = add_visual_style(&mut doc, "InterfereVpVS");
+        let vs_drag_h = add_visual_style(&mut doc, "DragVS");
+
+        let mut ucs_m = Ucs::new("BaseM");
+        ucs_m.handle = doc.allocate_handle();
+        let ucs_m_h = ucs_m.handle;
+        doc.ucss.add(ucs_m).unwrap();
+
+        let mut ucs_p = Ucs::new("BaseP");
+        ucs_p.handle = doc.allocate_handle();
+        let ucs_p_h = ucs_p.handle;
+        doc.ucss.add(ucs_p).unwrap();
+
+        doc.header.interfere_obj_vs_handle = vs_obj_h;
+        doc.header.interfere_vp_vs_handle = vs_vp_h;
+        doc.header.drag_vs_handle = vs_drag_h;
+        doc.header.ucs_base_handle = ucs_m_h;
+        doc.header.ucs_base = "BaseM".to_string();
+        doc.header.paper_ucs_base_handle = ucs_p_h;
+        doc.header.paper_ucs_base = "BaseP".to_string();
+
+        let src_bytes = DwgWriter::write_to_vec(&doc).unwrap();
+        let src_hdr = raw_header(&src_bytes, version);
+        assert_eq!(src_hdr.interfere_vp_vs_handle, vs_vp_h, "{version:?}");
+        let loaded = read(src_bytes);
+        assert!(matches!(
+            loaded.objects.get(&vs_vp_h),
+            Some(ObjectType::VisualStyle(_))
+        ));
+        assert_eq!(
+            loaded.header.interfere_obj_vs_handle, vs_obj_h,
+            "{version:?}: reader must preserve INTERFEREOBJVS"
+        );
+        assert_eq!(
+            loaded.header.interfere_vp_vs_handle, vs_vp_h,
+            "{version:?}: reader must preserve INTERFEREVPVS"
+        );
+        assert_eq!(
+            loaded.header.drag_vs_handle, vs_drag_h,
+            "{version:?}: reader must preserve DRAGVS"
+        );
+        assert_eq!(
+            loaded.header.ucs_base_handle, ucs_m_h,
+            "{version:?}: reader must preserve UCSBASE handle"
+        );
+        assert_eq!(
+            loaded.header.paper_ucs_base_handle, ucs_p_h,
+            "{version:?}: reader must preserve PUCSBASE handle"
+        );
+
+        let saved_bytes = DwgWriter::write_to_vec_with_options(&loaded, &preserve).unwrap();
+        let dst_hdr = raw_header(&saved_bytes, version);
+        assert_eq!(
+            dst_hdr.dwg_header_handles(),
+            src_hdr.dwg_header_handles(),
+            "{version:?}: unchanged header references"
+        );
+        assert_eq!(
+            dst_hdr.interfere_obj_vs_handle, vs_obj_h,
+            "{version:?}: preserve save must keep INTERFEREOBJVS handle"
+        );
+        assert_eq!(
+            dst_hdr.interfere_vp_vs_handle, vs_vp_h,
+            "{version:?}: preserve save must keep INTERFEREVPVS handle"
+        );
+        assert_eq!(
+            dst_hdr.drag_vs_handle, vs_drag_h,
+            "{version:?}: preserve save must keep DRAGVS handle"
+        );
+        assert_eq!(
+            dst_hdr.ucs_base_handle, ucs_m_h,
+            "{version:?}: preserve save must keep UCSBASE handle"
+        );
+        assert_eq!(
+            dst_hdr.paper_ucs_base_handle, ucs_p_h,
+            "{version:?}: preserve save must keep PUCSBASE handle"
+        );
+    }
+}
+
+#[test]
+fn preserve_mode_writes_user_modified_header_handles() {
+    use crate::tables::{Layer, LineType, TextStyle, Ucs};
+
+    let preserve = DwgWriteOptions {
+        preserve_unchanged_records: true,
+    };
+
+    for version in [DxfVersion::AC1021, DxfVersion::AC1032] {
+        let mut doc = CadDocument::with_version(version);
+        line(&mut doc, 1.0);
+
+        let mut layer_walls = Layer::new("Walls");
+        layer_walls.handle = doc.allocate_handle();
+        let walls_h = layer_walls.handle;
+        doc.layers.add(layer_walls).unwrap();
+
+        let mut layer_doors = Layer::new("Doors");
+        layer_doors.handle = doc.allocate_handle();
+        let doors_h = layer_doors.handle;
+        doc.layers.add(layer_doors).unwrap();
+
+        let mut lt_dashed = LineType::new("DASHED");
+        lt_dashed.handle = doc.allocate_handle();
+        let dashed_h = lt_dashed.handle;
+        doc.line_types.add(lt_dashed).unwrap();
+
+        let mut lt_center = LineType::new("CENTER");
+        lt_center.handle = doc.allocate_handle();
+        let center_h = lt_center.handle;
+        doc.line_types.add(lt_center).unwrap();
+
+        let mut style1 = TextStyle::new("Style1");
+        style1.handle = doc.allocate_handle();
+        let style1_h = style1.handle;
+        doc.text_styles.add(style1).unwrap();
+
+        let mut style2 = TextStyle::new("Style2");
+        style2.handle = doc.allocate_handle();
+        let style2_h = style2.handle;
+        doc.text_styles.add(style2).unwrap();
+
+        let mut ucs1 = Ucs::new("Ucs1");
+        ucs1.handle = doc.allocate_handle();
+        let ucs1_h = ucs1.handle;
+        doc.ucss.add(ucs1).unwrap();
+
+        let mut ucs2 = Ucs::new("Ucs2");
+        ucs2.handle = doc.allocate_handle();
+        let ucs2_h = ucs2.handle;
+        doc.ucss.add(ucs2).unwrap();
+
+        let vs1_h = add_visual_style(&mut doc, "VS1");
+        let vs2_h = add_visual_style(&mut doc, "VS2");
+
+        doc.header.current_layer_handle = walls_h;
+        doc.header.current_layer_name = "Walls".to_string();
+        doc.header.current_text_style_handle = style1_h;
+        doc.header.current_text_style_name = "Style1".to_string();
+        doc.header.dim_linetype_handle = Handle::NULL;
+        doc.header.dim_linetype_name.clear();
+        doc.header.dim_linetype1_handle = dashed_h;
+        doc.header.dim_linetype1_name = "DASHED".to_string();
+        doc.header.dim_linetype2_handle = Handle::NULL;
+        doc.header.dim_linetype2_name.clear();
+        doc.header.interfere_vp_vs_handle = vs1_h;
+        doc.header.model_space_ucs_handle = ucs1_h;
+        doc.header.model_space_ucs_name = "Ucs1".to_string();
+        doc.header.ucs_base_handle = ucs1_h;
+        doc.header.ucs_base = "Ucs1".to_string();
+
+        let src_bytes = DwgWriter::write_to_vec(&doc).unwrap();
+        let mut loaded = read(src_bytes);
+
+        // User modifies handles directly (leaving companion names stale) or
+        // modifies names directly (leaving companion handles stale):
+        loaded.header.current_layer_handle = doors_h;
+        loaded.header.current_text_style_name = "Style2".to_string();
+        loaded.header.dim_linetype_handle = dashed_h;
+        loaded.header.dim_linetype1_handle = Handle::NULL;
+        loaded.header.dim_linetype2_name = "CENTER".to_string();
+        loaded.header.interfere_vp_vs_handle = vs2_h;
+        loaded.header.model_space_ucs_handle = ucs2_h;
+        loaded.header.ucs_base_handle = ucs2_h;
+
+        let saved_bytes = DwgWriter::write_to_vec_with_options(&loaded, &preserve).unwrap();
+        let dst_hdr = raw_header(&saved_bytes, version);
+
+        assert_eq!(dst_hdr.current_layer_handle, doors_h, "{version:?}: CLAYER handle edit");
+        assert_eq!(dst_hdr.current_text_style_handle, style2_h, "{version:?}: TEXTSTYLE name edit");
+        assert_eq!(
+            dst_hdr.dim_linetype_handle, dashed_h,
+            "{version:?}: DIMLTYPE NULL -> handle edit"
+        );
+        assert_eq!(
+            dst_hdr.dim_linetype1_handle, Handle::NULL,
+            "{version:?}: DIMLTEX1 handle -> NULL edit"
+        );
+        assert_eq!(dst_hdr.dim_linetype2_handle, center_h, "{version:?}: DIMLTEX2 name edit");
+        assert_eq!(dst_hdr.interfere_vp_vs_handle, vs2_h, "{version:?}: INTERFEREVPVS handle edit");
+        assert_eq!(dst_hdr.model_space_ucs_handle, ucs2_h, "{version:?}: UCSNAME handle edit");
+        assert_eq!(dst_hdr.ucs_base_handle, ucs2_h, "{version:?}: UCSBASE handle edit");
+    }
+}
+
+#[test]
+fn preserve_mode_timespans_roundtrip_exact_day_ms_pairs() {
+    use crate::io::dwg::crc::{crc16, CRC16_SEED};
+    use crate::io::dwg::r12::header::HEADER_VARIABLES_END;
+
+    let preserve = DwgWriteOptions {
+        preserve_unchanged_records: true,
+    };
+
+    // AC1009 uses two fixed-width longs per timer. Test the canonical pairs
+    // and a source pair whose milliseconds carry into the following day.
+    let mut legacy = CadDocument::with_version(DxfVersion::AC1009);
+    legacy.header.total_editing_time = 1_001.0 / 86_400_000.0;
+    legacy.header.user_elapsed_time = 33.0 + 2_661_000.0 / 86_400_000.0;
+    line(&mut legacy, 1.0);
+    let mut bytes = DwgWriter::write_to_vec(&legacy).unwrap();
+    let canonical: Vec<_> = [0u32, 1_001, 33, 2_661_000]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let offset = bytes[..HEADER_VARIABLES_END]
+        .windows(canonical.len())
+        .position(|window| window == canonical)
+        .expect("AC1009 header timer fields");
+    let timer_range = offset..offset + canonical.len();
+    let saved = DwgWriter::write_to_vec_with_options(&read(bytes.clone()), &preserve).unwrap();
+    assert_eq!(&saved[timer_range.clone()], canonical);
+
+    let carried: Vec<_> = [0u32, 1_001, 32, 89_061_000]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    bytes[timer_range.clone()].copy_from_slice(&carried);
+    let crc = crc16(CRC16_SEED, &bytes[..HEADER_VARIABLES_END]);
+    bytes[HEADER_VARIABLES_END..HEADER_VARIABLES_END + 2].copy_from_slice(&crc.to_le_bytes());
+    let legacy = read(bytes);
+    let saved = DwgWriter::write_to_vec_with_options(&legacy, &preserve).unwrap();
+    assert_eq!(&saved[timer_range], carried, "AC1009 source timer pairs");
+
+    for (edit_pair, user_pair) in [
+        ((0, 1_001), (33, 2_661_000)),
+        ((33, 2_661_000), (0, 1_001)),
+    ] {
+        for version in [
+            DxfVersion::AC1014,
+            DxfVersion::AC1015,
+            DxfVersion::AC1018,
+            DxfVersion::AC1021,
+            DxfVersion::AC1024,
+            DxfVersion::AC1027,
+            DxfVersion::AC1032,
+        ] {
+            let mut doc = CadDocument::with_version(version);
+            doc.header.total_editing_time =
+                edit_pair.0 as f64 + edit_pair.1 as f64 / 86_400_000.0;
+            doc.header.user_elapsed_time =
+                user_pair.0 as f64 + user_pair.1 as f64 / 86_400_000.0;
+            line(&mut doc, 1.0);
+
+            let src_bytes = DwgWriter::write_to_vec(&doc).unwrap();
+            let loaded = read(src_bytes);
+            assert_eq!(
+                loaded.header.raw_dwg_dates.total_editing.map(|x| x.1),
+                Some(edit_pair),
+                "{version:?}: read TDINDWG {edit_pair:?}"
+            );
+            assert_eq!(
+                loaded.header.raw_dwg_dates.user_elapsed.map(|x| x.1),
+                Some(user_pair),
+                "{version:?}: read TDUSRTIMER {user_pair:?}"
+            );
+
+            let saved_bytes = DwgWriter::write_to_vec_with_options(&loaded, &preserve).unwrap();
+            let dst_hdr = raw_header(&saved_bytes, version);
+            assert_eq!(
+                dst_hdr.raw_dwg_dates.total_editing.map(|x| x.1),
+                Some(edit_pair),
+                "{version:?}: preserve round-trip TDINDWG {edit_pair:?}"
+            );
+            assert_eq!(
+                dst_hdr.raw_dwg_dates.user_elapsed.map(|x| x.1),
+                Some(user_pair),
+                "{version:?}: preserve round-trip TDUSRTIMER {user_pair:?}"
+            );
+        }
+    }
 }

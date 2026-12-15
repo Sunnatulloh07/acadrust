@@ -711,6 +711,17 @@ impl Codec {
     }
 
     fn timer(&mut self, value: &mut f64) {
+        if !self.read {
+            // Writing starts with the source header bytes. Keep the original
+            // integer pair when its duration still matches the document.
+            let raw = &self.data[self.pos..self.pos + 8];
+            let day = u32::from_le_bytes(raw[..4].try_into().unwrap());
+            let milliseconds = u32::from_le_bytes(raw[4..].try_into().unwrap());
+            if *value == f64::from(day) + f64::from(milliseconds) / 86_400_000.0 {
+                self.skip(8);
+                return;
+            }
+        }
         let mut day = value.floor() as u32;
         let mut milliseconds = ((value.fract() * 86_400_000.0).round().max(0.0)) as u32;
         self.long(&mut day);

@@ -94,7 +94,7 @@ fn resolve_one(blocks: &Table<BlockRecord>, name: String, mut handle: Handle) ->
         handle = Handle::NULL;
     }
     if handle.is_null() {
-        handle = handle_for_name(blocks, &name);
+        handle = dimension_arrow_handle_for_name(blocks, &name);
     }
     let name = if name_is_blank(&name) {
         if handle.is_null() {
@@ -112,7 +112,7 @@ fn resolve_one(blocks: &Table<BlockRecord>, name: String, mut handle: Handle) ->
     (name, handle)
 }
 
-fn handle_for_name(blocks: &Table<BlockRecord>, name: &str) -> Handle {
+pub(crate) fn dimension_arrow_handle_for_name(blocks: &Table<BlockRecord>, name: &str) -> Handle {
     let trimmed = name.trim();
     if name_is_blank(trimmed) {
         return Handle::NULL;

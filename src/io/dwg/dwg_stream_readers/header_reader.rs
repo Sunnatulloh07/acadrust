@@ -203,6 +203,7 @@ impl SectionReader {
         (day, ms)
     }
 
+    // All section-based DWG versions store days and a full millisecond count.
     fn read_timespan(&mut self) -> (i32, i32) {
         let days = self.read_bit_long();
         let ms = self.read_bit_long();
@@ -525,7 +526,7 @@ fn read_header_fields(r: &mut SectionReader, v: DxfVersion, h: &mut HeaderVariab
     if r2000_plus(v) {
         h.paper_ucs_ortho_ref = Handle::new(r.read_handle());
         h.paper_ucs_ortho_view = r.read_bit_short();
-        r.read_handle(); // PUCSBASE
+        h.paper_ucs_base_handle = Handle::new(r.read_handle());
 
         // Paper space orthographic origins (6 × 3BD)
         for origin in h.paper_ucs_ortho_origins.iter_mut() {
@@ -550,7 +551,7 @@ fn read_header_fields(r: &mut SectionReader, v: DxfVersion, h: &mut HeaderVariab
     if r2000_plus(v) {
         h.ucs_ortho_ref = Handle::new(r.read_handle());
         h.ucs_ortho_view = r.read_bit_short();
-        r.read_handle(); // UCSBASE
+        h.ucs_base_handle = Handle::new(r.read_handle());
 
         // Model space orthographic origins (6 × 3BD)
         for origin in h.ucs_ortho_origins.iter_mut() {
@@ -773,7 +774,7 @@ fn read_header_fields(r: &mut SectionReader, v: DxfVersion, h: &mut HeaderVariab
     if r2007_plus(v) {
         h.acad_visualstyle_dict_handle = Handle::new(r.read_handle());
         if r2013_plus(v) {
-            r.read_handle(); // unknown
+            h.r2013_unknown_handle = Handle::new(r.read_handle());
         }
     }
 
@@ -858,9 +859,9 @@ fn read_header_fields(r: &mut SectionReader, v: DxfVersion, h: &mut HeaderVariab
 
         h.interference_color = r.read_cm_color();
 
-        r.read_handle(); // INTERFEREOBJVS
-        r.read_handle(); // INTERFEREVPVS
-        r.read_handle(); // DRAGVS
+        h.interfere_obj_vs_handle = Handle::new(r.read_handle());
+        h.interfere_vp_vs_handle = Handle::new(r.read_handle());
+        h.drag_vs_handle = Handle::new(r.read_handle());
 
         h.cast_shadow = r.read_byte() as i16; // CSHADOW
         h.shadow_plane_location = r.read_bit_double();

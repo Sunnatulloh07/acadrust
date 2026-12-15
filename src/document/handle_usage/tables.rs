@@ -243,6 +243,8 @@ pub(super) fn visit(d: &CadDocument, u: &mut HandleUsage) -> Result<()> {
         paper_ucs_base: _,
         model_space_ucs_handle: _,
         paper_space_ucs_handle: _,
+        ucs_base_handle: _,
+        paper_ucs_base_handle: _,
         handle_seed: _,
         current_layer_handle: _,
         current_text_style_handle: _,
@@ -284,6 +286,10 @@ pub(super) fn visit(d: &CadDocument, u: &mut HandleUsage) -> Result<()> {
         acad_material_dict_handle: _,
         acad_color_dict_handle: _,
         acad_visualstyle_dict_handle: _,
+        r2013_unknown_handle: _,
+        interfere_obj_vs_handle: _,
+        interfere_vp_vs_handle: _,
+        drag_vs_handle: _,
         model_space_block_handle: _,
         paper_space_block_handle: _,
         bylayer_linetype_handle: _,
@@ -296,6 +302,7 @@ pub(super) fn visit(d: &CadDocument, u: &mut HandleUsage) -> Result<()> {
         total_editing_time: _,
         user_elapsed_time: _,
         raw_dwg_dates: _,
+        raw_dwg_handles: _,
         fingerprint_guid: _,
         version_guid: _,
         menu_name: _,
@@ -318,6 +325,8 @@ pub(super) fn visit(d: &CadDocument, u: &mut HandleUsage) -> Result<()> {
     u.protect(h.paper_ucs_ortho_ref);
     u.protect(h.model_space_ucs_handle);
     u.protect(h.paper_space_ucs_handle);
+    u.protect(h.ucs_base_handle);
+    u.protect(h.paper_ucs_base_handle);
     u.protect(h.current_layer_handle);
     u.protect(h.current_text_style_handle);
     u.protect(h.current_linetype_handle);
@@ -353,6 +362,10 @@ pub(super) fn visit(d: &CadDocument, u: &mut HandleUsage) -> Result<()> {
     u.protect(h.acad_material_dict_handle);
     u.protect(h.acad_color_dict_handle);
     u.protect(h.acad_visualstyle_dict_handle);
+    u.protect(h.r2013_unknown_handle);
+    u.protect(h.interfere_obj_vs_handle);
+    u.protect(h.interfere_vp_vs_handle);
+    u.protect(h.drag_vs_handle);
     u.protect(h.model_space_block_handle);
     u.protect(h.paper_space_block_handle);
     u.protect(h.bylayer_linetype_handle);

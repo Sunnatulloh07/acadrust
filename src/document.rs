@@ -129,7 +129,8 @@ mod legacy_header;
 mod record_snapshot;
 mod semantic_inventory;
 pub(crate) use dim_header::{
-    apply_dimension_arrow_header, dimension_arrow_dxf_name, sync_dimension_arrow_header,
+    apply_dimension_arrow_header, dimension_arrow_dxf_name, dimension_arrow_handle_for_name,
+    sync_dimension_arrow_header,
 };
 pub use legacy_header::LegacyHeaderState;
 pub use semantic_inventory::*;
@@ -714,6 +715,10 @@ pub struct HeaderVariables {
     /// UCSNAME (PSPACE) - handle of the UCS record `paper_space_ucs_name` names.
     /// A DWG stores this handle; the DWG writer sets it from the name.
     pub paper_space_ucs_handle: Handle,
+    /// UCSBASE (MSPACE) - handle of the base UCS for orthographic views (R2000+)
+    pub ucs_base_handle: Handle,
+    /// PUCSBASE (PSPACE) - handle of the paper-space base UCS for orthographic views (R2000+)
+    pub paper_ucs_base_handle: Handle,
 
     // ==================== Handles/References ====================
     /// HANDSEED - Next available handle
@@ -802,6 +807,15 @@ pub struct HeaderVariables {
     pub acad_color_dict_handle: Handle,
     /// ACAD_VISUALSTYLE dictionary (R2007+)
     pub acad_visualstyle_dict_handle: Handle,
+    /// Undocumented R2013+ handle immediately following `ACAD_VISUALSTYLE`
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) r2013_unknown_handle: Handle,
+    /// INTERFEREOBJVS - Visual style handle for interference objects (R2007+)
+    pub interfere_obj_vs_handle: Handle,
+    /// INTERFEREVPVS - Visual style handle for interference viewport (R2007+)
+    pub interfere_vp_vs_handle: Handle,
+    /// DRAGVS - Visual style handle while creating 3D solid primitives and meshes (R2007+)
+    pub drag_vs_handle: Handle,
 
     // ==================== Block Record Handles ====================
     /// *MODEL_SPACE block record
@@ -830,6 +844,9 @@ pub struct HeaderVariables {
     /// round-trip bit-for-bit without float truncation.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) raw_dwg_dates: RawDwgHeaderDates,
+    /// Source DWG handles and their corresponding values after document loading.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) raw_dwg_handles: RawDwgHeaderHandlesSlot,
 
     // ==================== Metadata ====================
     /// Fingerprint GUID
@@ -885,6 +902,79 @@ impl PartialEq for RawDwgHeaderDates {
     fn eq(&self, _other: &Self) -> bool {
         true
     }
+}
+
+/// Source bookkeeping is ignored by `HeaderVariables::eq`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RawDwgHeaderHandlesSlot(pub Option<Arc<DwgHeaderHandleSnapshot>>);
+
+impl PartialEq for RawDwgHeaderHandlesSlot {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DwgHeaderHandleSnapshot {
+    pub source: RawDwgHeaderHandles,
+    pub loaded: RawDwgHeaderHandles,
+}
+
+/// Values before reader repairs, or after repairs and name resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RawDwgHeaderHandles {
+    pub handle_seed: u64,
+    pub current_plotstyle_type: i16,
+    pub current_layer: (Handle, String),
+    pub current_text_style: (Handle, String),
+    pub current_linetype: (Handle, String),
+    pub current_dimstyle: (Handle, String),
+    pub current_multiline_style: (Handle, String),
+    pub model_space_ucs: (Handle, String),
+    pub paper_space_ucs: (Handle, String),
+    pub ucs_base: (Handle, String),
+    pub paper_ucs_base: (Handle, String),
+    pub dim_text_style: (Handle, String),
+    pub dim_linetype: (Handle, String),
+    pub dim_linetype1: (Handle, String),
+    pub dim_linetype2: (Handle, String),
+    pub dim_arrow_block: (Handle, String),
+    pub dim_arrow_block1: (Handle, String),
+    pub dim_arrow_block2: (Handle, String),
+    pub dim_leader_arrow_block: (Handle, String),
+    pub current_vx_handle: Handle,
+    pub current_material_handle: Handle,
+    pub ucs_ortho_ref: Handle,
+    pub paper_ucs_ortho_ref: Handle,
+    pub current_plotstyle_handle: Handle,
+    pub interfere_obj_vs_handle: Handle,
+    pub interfere_vp_vs_handle: Handle,
+    pub drag_vs_handle: Handle,
+    pub r2013_unknown_handle: Handle,
+    pub block_control_handle: Handle,
+    pub layer_control_handle: Handle,
+    pub style_control_handle: Handle,
+    pub linetype_control_handle: Handle,
+    pub view_control_handle: Handle,
+    pub ucs_control_handle: Handle,
+    pub vport_control_handle: Handle,
+    pub appid_control_handle: Handle,
+    pub dimstyle_control_handle: Handle,
+    pub vpent_hdr_control_handle: Handle,
+    pub named_objects_dict_handle: Handle,
+    pub acad_group_dict_handle: Handle,
+    pub acad_mlinestyle_dict_handle: Handle,
+    pub acad_layout_dict_handle: Handle,
+    pub acad_plotsettings_dict_handle: Handle,
+    pub acad_plotstylename_dict_handle: Handle,
+    pub acad_material_dict_handle: Handle,
+    pub acad_color_dict_handle: Handle,
+    pub acad_visualstyle_dict_handle: Handle,
+    pub model_space_block_handle: Handle,
+    pub paper_space_block_handle: Handle,
+    pub bylayer_linetype_handle: Handle,
+    pub byblock_linetype_handle: Handle,
+    pub continuous_linetype_handle: Handle,
 }
 
 /// Convert a Julian day or day-fraction timespan into `(day, milliseconds)`
@@ -961,6 +1051,84 @@ impl HeaderVariables {
             }
         }
         julian_or_timespan_to_day_ms(value)
+    }
+
+    pub(crate) fn dwg_header_handles(&self) -> RawDwgHeaderHandles {
+        RawDwgHeaderHandles {
+            handle_seed: self.handle_seed,
+            current_plotstyle_type: self.current_plotstyle_type,
+            current_layer: (self.current_layer_handle, self.current_layer_name.clone()),
+            current_text_style: (
+                self.current_text_style_handle,
+                self.current_text_style_name.clone(),
+            ),
+            current_linetype: (
+                self.current_linetype_handle,
+                self.current_linetype_name.clone(),
+            ),
+            current_dimstyle: (
+                self.current_dimstyle_handle,
+                self.current_dimstyle_name.clone(),
+            ),
+            current_multiline_style: (
+                self.current_multiline_style_handle,
+                self.multiline_style.clone(),
+            ),
+            model_space_ucs: (
+                self.model_space_ucs_handle,
+                self.model_space_ucs_name.clone(),
+            ),
+            paper_space_ucs: (
+                self.paper_space_ucs_handle,
+                self.paper_space_ucs_name.clone(),
+            ),
+            ucs_base: (self.ucs_base_handle, self.ucs_base.clone()),
+            paper_ucs_base: (self.paper_ucs_base_handle, self.paper_ucs_base.clone()),
+            dim_text_style: (self.dim_text_style_handle, self.dim_text_style_name.clone()),
+            dim_linetype: (self.dim_linetype_handle, self.dim_linetype_name.clone()),
+            dim_linetype1: (self.dim_linetype1_handle, self.dim_linetype1_name.clone()),
+            dim_linetype2: (self.dim_linetype2_handle, self.dim_linetype2_name.clone()),
+            dim_arrow_block: (self.dim_arrow_block_handle, self.dim_arrow_block.clone()),
+            dim_arrow_block1: (self.dim_arrow_block1_handle, self.dim_arrow_block1.clone()),
+            dim_arrow_block2: (self.dim_arrow_block2_handle, self.dim_arrow_block2.clone()),
+            dim_leader_arrow_block: (
+                self.dim_leader_arrow_block_handle,
+                self.dim_leader_arrow_block.clone(),
+            ),
+            current_vx_handle: self.current_vx_handle,
+            current_material_handle: self.current_material_handle,
+            ucs_ortho_ref: self.ucs_ortho_ref,
+            paper_ucs_ortho_ref: self.paper_ucs_ortho_ref,
+            current_plotstyle_handle: self.current_plotstyle_handle,
+            interfere_obj_vs_handle: self.interfere_obj_vs_handle,
+            interfere_vp_vs_handle: self.interfere_vp_vs_handle,
+            drag_vs_handle: self.drag_vs_handle,
+            r2013_unknown_handle: self.r2013_unknown_handle,
+            block_control_handle: self.block_control_handle,
+            layer_control_handle: self.layer_control_handle,
+            style_control_handle: self.style_control_handle,
+            linetype_control_handle: self.linetype_control_handle,
+            view_control_handle: self.view_control_handle,
+            ucs_control_handle: self.ucs_control_handle,
+            vport_control_handle: self.vport_control_handle,
+            appid_control_handle: self.appid_control_handle,
+            dimstyle_control_handle: self.dimstyle_control_handle,
+            vpent_hdr_control_handle: self.vpent_hdr_control_handle,
+            named_objects_dict_handle: self.named_objects_dict_handle,
+            acad_group_dict_handle: self.acad_group_dict_handle,
+            acad_mlinestyle_dict_handle: self.acad_mlinestyle_dict_handle,
+            acad_layout_dict_handle: self.acad_layout_dict_handle,
+            acad_plotsettings_dict_handle: self.acad_plotsettings_dict_handle,
+            acad_plotstylename_dict_handle: self.acad_plotstylename_dict_handle,
+            acad_material_dict_handle: self.acad_material_dict_handle,
+            acad_color_dict_handle: self.acad_color_dict_handle,
+            acad_visualstyle_dict_handle: self.acad_visualstyle_dict_handle,
+            model_space_block_handle: self.model_space_block_handle,
+            paper_space_block_handle: self.paper_space_block_handle,
+            bylayer_linetype_handle: self.bylayer_linetype_handle,
+            byblock_linetype_handle: self.byblock_linetype_handle,
+            continuous_linetype_handle: self.continuous_linetype_handle,
+        }
     }
 }
 
@@ -1228,6 +1396,8 @@ impl Default for HeaderVariables {
             paper_ucs_base: String::new(),
             model_space_ucs_handle: Handle::NULL,
             paper_space_ucs_handle: Handle::NULL,
+            ucs_base_handle: Handle::NULL,
+            paper_ucs_base_handle: Handle::NULL,
 
             // Handles
             handle_seed: 1,
@@ -1275,6 +1445,10 @@ impl Default for HeaderVariables {
             acad_material_dict_handle: Handle::NULL,
             acad_color_dict_handle: Handle::NULL,
             acad_visualstyle_dict_handle: Handle::NULL,
+            r2013_unknown_handle: Handle::NULL,
+            interfere_obj_vs_handle: Handle::NULL,
+            interfere_vp_vs_handle: Handle::NULL,
+            drag_vs_handle: Handle::NULL,
 
             // Block record handles
             model_space_block_handle: Handle::NULL,
@@ -1291,6 +1465,7 @@ impl Default for HeaderVariables {
             total_editing_time: 0.0,
             user_elapsed_time: 0.0,
             raw_dwg_dates: RawDwgHeaderDates::default(),
+            raw_dwg_handles: RawDwgHeaderHandlesSlot::default(),
 
             // Metadata
             fingerprint_guid: String::new(),
@@ -7508,6 +7683,12 @@ impl CadDocument {
                 &mut self.header.acad_material_dict_handle,
                 &mut self.header.acad_color_dict_handle,
                 &mut self.header.acad_visualstyle_dict_handle,
+                &mut self.header.r2013_unknown_handle,
+                &mut self.header.interfere_obj_vs_handle,
+                &mut self.header.interfere_vp_vs_handle,
+                &mut self.header.drag_vs_handle,
+                &mut self.header.current_material_handle,
+                &mut self.header.current_plotstyle_handle,
                 &mut self.header.current_multiline_style_handle,
             ];
             for handle in header_handles {
